@@ -4,9 +4,19 @@ on:
   push:
     tags: ['v*']
   pull_request:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing RustNote release tag
+        required: true
+        type: string
 
 permissions:
   contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+  BUILD_REF: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
 
 jobs:
   preflight:
@@ -16,6 +26,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+          ref: ${{ env.BUILD_REF }}
       - name: Reject private files in source manifest
         run: python3 scripts/release.py preflight HEAD
 
@@ -28,6 +39,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ env.BUILD_REF }}
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: stable
@@ -46,7 +58,7 @@ jobs:
       - name: Package executable
         run: python scripts/release.py windows target/release/rustnote.exe dist/RustNote.exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: env.RELEASE_TAG != ''
         with:
           name: rustnote-windows
           path: dist/RustNote.exe
@@ -59,6 +71,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ env.BUILD_REF }}
       - name: Install native UI build libraries
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxkbcommon-dev libwayland-dev libudev-dev pkg-config
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
@@ -74,7 +87,7 @@ jobs:
       - name: Package tarball
         run: python3 scripts/release.py linux target/release/rustnote dist/RustNote-linux-x86_64.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: env.RELEASE_TAG != ''
         with:
           name: rustnote-linux
           path: dist/RustNote-linux-x86_64.tar.gz
@@ -87,6 +100,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ env.BUILD_REF }}
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: stable
@@ -104,12 +118,12 @@ jobs:
       - name: Package and ad hoc sign app
         run: |
           VERSION=0.1.0
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then VERSION="${GITHUB_REF_NAME#v}"; fi
+          if [[ -n "$RELEASE_TAG" ]]; then VERSION="${RELEASE_TAG#v}"; fi
           python3 scripts/release.py macos dist/rustnote-universal dist/RustNote-macos-universal.zip "$VERSION"
           ditto -x -k dist/RustNote-macos-universal.zip dist/smoke
           dist/smoke/RustNote.app/Contents/MacOS/RustNote --smoke
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: env.RELEASE_TAG != ''
         with:
           name: rustnote-macos
           path: dist/RustNote-macos-universal.zip
@@ -125,6 +139,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ env.BUILD_REF }}
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
@@ -141,7 +156,7 @@ jobs:
       - run: npm test
 
   draft-release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     needs: [desktop-windows, desktop-linux, desktop-macos, worker]
     runs-on: ubuntu-latest
     permissions:
@@ -151,6 +166,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+          ref: ${{ env.BUILD_REF }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: rustnote-*
@@ -158,19 +174,19 @@ jobs:
           merge-multiple: true
       - name: Archive exact tag and calculate checksums
         run: |
-          python3 scripts/release.py source "${GITHUB_REF_NAME}" dist/sourcecode.zip
+          python3 scripts/release.py source "$RELEASE_TAG" dist/sourcecode.zip
           python3 scripts/release.py checksums dist
           ls -lh dist
       - name: Create or update draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "${GITHUB_REF_NAME}" --json isDraft --jq .isDraft > draft-state.txt 2>/dev/null; then
+          if gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft > draft-state.txt 2>/dev/null; then
             if [ "$(cat draft-state.txt)" != "true" ]; then
               echo "Refusing to alter an already published release" >&2
               exit 1
             fi
-            gh release upload "${GITHUB_REF_NAME}" dist/RustNote.exe dist/RustNote-macos-universal.zip dist/RustNote-linux-x86_64.tar.gz dist/sourcecode.zip dist/THIRD_PARTY_NOTICES.txt dist/SHA256SUMS --clobber
+            gh release upload "$RELEASE_TAG" dist/RustNote.exe dist/RustNote-macos-universal.zip dist/RustNote-linux-x86_64.tar.gz dist/sourcecode.zip dist/THIRD_PARTY_NOTICES.txt dist/SHA256SUMS --clobber
           else
-            gh release create "${GITHUB_REF_NAME}" dist/RustNote.exe dist/RustNote-macos-universal.zip dist/RustNote-linux-x86_64.tar.gz dist/sourcecode.zip dist/THIRD_PARTY_NOTICES.txt dist/SHA256SUMS --verify-tag --draft --title "RustNote ${GITHUB_REF_NAME}" --notes "Draft release for validation. macOS app is ad hoc signed and not notarized."
+            gh release create "$RELEASE_TAG" dist/RustNote.exe dist/RustNote-macos-universal.zip dist/RustNote-linux-x86_64.tar.gz dist/sourcecode.zip dist/THIRD_PARTY_NOTICES.txt dist/SHA256SUMS --verify-tag --draft --title "RustNote $RELEASE_TAG" --notes "Draft release for validation. macOS app is ad hoc signed and not notarized."
           fi
