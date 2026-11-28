@@ -1,4 +1,6 @@
+pub mod managed;
 mod oauth;
+mod wrangler;
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -31,7 +33,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Conflict(_) => f.write_str("The note changed on another device"),
-            Self::Unauthorized => f.write_str("Sign in to Cloudflare Access again"),
+            Self::Unauthorized => f.write_str("Sign in to Cloudflare again"),
             Self::NotFound => f.write_str("The note, image, or link could not be found"),
             Self::Other(message) => f.write_str(message),
         }
@@ -50,7 +52,7 @@ pub struct Client {
 
 struct Session {
     subject: String,
-    credentials: Credentials,
+    credentials: Option<Credentials>,
     access: Grant,
 }
 
@@ -77,16 +79,26 @@ impl Client {
     pub fn sign_in(&mut self) -> Result<Identity> {
         let (credentials, grant) = oauth::sign_in(&self.agent, self.endpoint())?;
         let identity = self.identity(&grant)?;
-        self.start_session(&identity, credentials, grant);
+        self.start_session(&identity, Some(credentials), grant);
         Ok(identity)
     }
 
     pub fn restore(&mut self, subject: &str) -> Result<Identity> {
         let credential = self.credential_entry(subject)?;
         let saved = credential.get_password().map_err(|_| Error::Unauthorized)?;
-        let mut credentials =
-            serde_json::from_str::<Credentials>(&saved).map_err(|_| Error::Unauthorized)?;
-        let grant = oauth::refresh(&self.agent, &mut credentials)?;
+        let stored: serde_json::Value =
+            serde_json::from_str(&saved).map_err(|_| Error::Unauthorized)?;
+        let (credentials, grant) = if let Some(token) = stored
+            .get("managed_token")
+            .and_then(serde_json::Value::as_str)
+        {
+            (None, managed_grant(token)?)
+        } else {
+            let mut credentials =
+                serde_json::from_value::<Credentials>(stored).map_err(|_| Error::Unauthorized)?;
+            let grant = oauth::refresh(&self.agent, &mut credentials)?;
+            (Some(credentials), grant)
+        };
         let identity = self.identity(&grant)?;
         if identity.subject != subject {
             return Err(Error::Unauthorized);
@@ -97,10 +109,16 @@ impl Client {
 
     pub fn sign_out(&mut self) {
         if let Some(session) = self.session.take() {
-            if let Ok(entry) = self.credential_entry(&session.subject) {
-                let _ = entry.delete_credential();
+            self.forget_credentials(&session.subject);
+            if let Some(credentials) = &session.credentials {
+                oauth::revoke(&self.agent, credentials);
             }
-            oauth::revoke(&self.agent, &session.credentials);
+        }
+    }
+
+    pub fn forget_credentials(&self, subject: &str) {
+        if let Ok(entry) = self.credential_entry(subject) {
+            let _ = entry.delete_credential();
         }
     }
 
@@ -189,7 +207,12 @@ impl Client {
         })
     }
 
-    fn start_session(&mut self, identity: &Identity, credentials: Credentials, access: Grant) {
+    fn start_session(
+        &mut self,
+        identity: &Identity,
+        credentials: Option<Credentials>,
+        access: Grant,
+    ) {
         let session = Session {
             subject: identity.subject.clone(),
             credentials,
@@ -209,17 +232,27 @@ impl Client {
     }
 
     fn save_credentials(&self, session: &Session) {
-        if session.credentials.refresh_token.is_some()
-            && let Ok(entry) = self.credential_entry(&session.subject)
-            && let Ok(value) = serde_json::to_string(&session.credentials)
-        {
+        let value = match &session.credentials {
+            Some(credentials) if credentials.refresh_token.is_some() => {
+                serde_json::to_string(credentials)
+            }
+            Some(_) => return,
+            None => {
+                serde_json::to_string(&serde_json::json!({ "managed_token": session.access.token }))
+            }
+        };
+        if let (Ok(entry), Ok(value)) = (self.credential_entry(&session.subject), value) {
             let _ = entry.set_password(&value);
         }
     }
 
     fn refresh(&mut self) -> Result<()> {
         let mut session = self.session.take().ok_or(Error::Unauthorized)?;
-        let result = oauth::refresh(&self.agent, &mut session.credentials);
+        let result = session
+            .credentials
+            .as_mut()
+            .ok_or(Error::Unauthorized)
+            .and_then(|credentials| oauth::refresh(&self.agent, credentials));
         if let Ok(access) = result {
             session.access = access;
             self.save_credentials(&session);
@@ -252,18 +285,14 @@ impl Client {
         content_type: &str,
         bytes: &[u8],
     ) -> Result<Response<Body>> {
-        let expires_at = self
-            .session
-            .as_ref()
-            .ok_or(Error::Unauthorized)?
-            .access
-            .expires_at;
-        if expires_at <= Instant::now() + Duration::from_secs(10) {
+        let session = self.session.as_ref().ok_or(Error::Unauthorized)?;
+        let refreshable = session.credentials.is_some();
+        if refreshable && session.access.expires_at <= Instant::now() + Duration::from_secs(10) {
             self.refresh()?;
         }
         let url = format!("{}{API_PATH}{path}", self.origin);
         let response = self.send_authorized(method.clone(), &url, content_type, bytes)?;
-        if response.status().as_u16() == 401 {
+        if refreshable && response.status().as_u16() == 401 {
             self.refresh()?;
             return self.send_authorized(method, &url, content_type, bytes);
         }
@@ -287,6 +316,19 @@ impl Client {
             bytes,
         )
     }
+}
+
+fn managed_grant(token: &str) -> Result<Grant> {
+    if !URL_SAFE_NO_PAD
+        .decode(token)
+        .is_ok_and(|bytes| bytes.len() == 32)
+    {
+        return Err(Error::Unauthorized);
+    }
+    Ok(Grant {
+        token: token.to_owned(),
+        expires_at: Instant::now(),
+    })
 }
 
 fn parse_origin(endpoint: &str) -> Result<String> {

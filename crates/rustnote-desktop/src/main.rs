@@ -90,6 +90,8 @@ struct App {
     cache: CommonMarkCache,
     message: String,
     endpoint_input: String,
+    cloud_accounts: Vec<rustnote_cloud_client::managed::Account>,
+    cloud_busy: bool,
     show_account: bool,
     show_shares: bool,
     share_password: String,
@@ -135,6 +137,8 @@ impl App {
             cache: CommonMarkCache::default(),
             message: String::new(),
             endpoint_input,
+            cloud_accounts: Vec::new(),
+            cloud_busy: false,
             show_account: false,
             show_shares: false,
             share_password: String::new(),
@@ -414,11 +418,19 @@ impl App {
     fn handle_cloud_events(&mut self) {
         while let Some(event) = self.cloud.try_recv() {
             match event {
+                CloudEvent::Accounts(accounts) => {
+                    self.cloud_busy = false;
+                    self.cloud_accounts = accounts;
+                    self.show_account = true;
+                    self.status(self.t("Choose a Cloudflare account", "Chọn tài khoản Cloudflare"));
+                }
                 CloudEvent::SignedIn {
                     workspace_id,
                     label,
                     open_workspace,
                 } => {
+                    self.cloud_busy = false;
+                    self.cloud_accounts.clear();
                     self.cloud_workspace = Some(workspace_id.clone());
                     self.refresh_workspaces();
                     self.status(format!("{}: {label}", self.t("Connected", "Đã kết nối")));
@@ -429,6 +441,8 @@ impl App {
                     self.cloud.send(CloudCommand::Sync(workspace_id));
                 }
                 CloudEvent::SignedOut => {
+                    self.cloud_busy = false;
+                    self.cloud_accounts.clear();
                     self.cloud_workspace = None;
                     self.choose_workspace(OFFLINE.into());
                     self.refresh_workspaces();
@@ -494,7 +508,10 @@ impl App {
                     self.share_links.retain(|l| l.id != link_id);
                     self.status(self.t("Share link revoked", "Đã thu hồi liên kết"));
                 }
-                CloudEvent::Error(message) => self.status(message),
+                CloudEvent::Error(message) => {
+                    self.cloud_busy = false;
+                    self.status(message);
+                }
                 _ => {}
             }
         }
@@ -923,19 +940,111 @@ impl App {
             return;
         }
         let mut open = self.show_account;
-        egui::Window::new(self.t("Cloud account", "Tài khoản đám mây")).open(&mut open).show(ctx,|ui|{
-            ui.label(self.t("Cloud sync is optional. Your offline notes stay on this device until you copy them to a cloud workspace.","Đồng bộ đám mây là tùy chọn. Ghi chú ngoại tuyến vẫn trên thiết bị cho tới khi bạn sao chép chúng vào không gian đám mây."));
-            ui.label(self.t("Worker URL", "Địa chỉ Worker"));ui.text_edit_singleline(&mut self.endpoint_input);
-            if ui.button(self.t("Sign in with browser", "Đăng nhập bằng trình duyệt")).clicked(){self.cloud.send(CloudCommand::SignIn(self.endpoint_input.trim().to_owned()));self.status(self.t("Opening browser…", "Đang mở trình duyệt…"));}
-            if ui.button(self.t("Sign out", "Đăng xuất")).clicked(){self.cloud.send(CloudCommand::SignOut);}
-            if let Some(workspace) = self.cloud_workspace.clone() {
-                if self.workspace == OFFLINE && self.selected.is_some()
-                    && ui.button(self.t("Sync this local note", "Đồng bộ ghi chú này")).clicked()
-                {
-                    self.copy_to(&workspace);
+        egui::Window::new(self.t("Cloud account", "Tài khoản đám mây"))
+            .open(&mut open)
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 62.0))
+            .default_width(360.0)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                if let Some(workspace) = self.cloud_workspace.as_ref() {
+                    if let Some(label) = self
+                        .workspaces
+                        .iter()
+                        .find(|w| &w.id == workspace)
+                        .map(|w| w.label.clone())
+                    {
+                        ui.label(label);
+                    }
                 }
-            }
-        });
+                if self.cloud_busy {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(self.t(
+                            "Connecting to Cloudflare and setting up sync…",
+                            "Đang kết nối Cloudflare và thiết lập đồng bộ…",
+                        ));
+                    });
+                } else if !self.cloud_accounts.is_empty() {
+                    ui.label(self.t("Choose a Cloudflare account", "Chọn tài khoản Cloudflare"));
+                    let mut chosen = None;
+                    for account in &self.cloud_accounts {
+                        if ui.button(&account.name).clicked() {
+                            chosen = Some(account.id.clone());
+                        }
+                    }
+                    if let Some(account_id) = chosen {
+                        self.cloud_accounts.clear();
+                        self.cloud_busy = true;
+                        self.cloud.send(CloudCommand::ChooseAccount(account_id));
+                        self.status(
+                            self.t("Setting up cloud sync…", "Đang thiết lập đồng bộ đám mây…"),
+                        );
+                    }
+                } else if self.cloud_workspace.is_none()
+                    && ui
+                        .button(self.t("Sign in to Cloudflare", "Đăng nhập Cloudflare"))
+                        .clicked()
+                {
+                    self.cloud_busy = true;
+                    self.cloud.send(CloudCommand::SignIn);
+                    self.status(self.t(
+                        "Opening Cloudflare sign-in…",
+                        "Đang mở đăng nhập Cloudflare…",
+                    ));
+                }
+                if self.cloud_workspace.is_some()
+                    && ui
+                        .add_enabled(
+                            !self.cloud_busy,
+                            egui::Button::new(self.t("Sign out", "Đăng xuất")),
+                        )
+                        .clicked()
+                {
+                    self.cloud_busy = true;
+                    self.cloud.send(CloudCommand::SignOut);
+                }
+                if let Some(workspace) = self.cloud_workspace.clone() {
+                    if self.workspace == OFFLINE
+                        && self.selected.is_some()
+                        && ui
+                            .button(self.t("Sync this local note", "Đồng bộ ghi chú này"))
+                            .clicked()
+                    {
+                        self.copy_to(&workspace);
+                    }
+                }
+                if self.cloud_workspace.is_none()
+                    && !self.cloud_busy
+                    && self.cloud_accounts.is_empty()
+                {
+                    ui.collapsing(self.t("Advanced", "Nâng cao"), |ui| {
+                        ui.label(self.t("Existing Worker URL", "Địa chỉ Worker hiện có"));
+                        ui.text_edit_singleline(&mut self.endpoint_input);
+                        let valid = !self.endpoint_input.trim().is_empty();
+                        if ui
+                            .add_enabled(
+                                valid,
+                                egui::Button::new(
+                                    self.t("Connect existing Worker", "Kết nối Worker hiện có"),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            self.cloud_busy = true;
+                            self.cloud.send(CloudCommand::LegacySignIn(
+                                self.endpoint_input.trim().to_owned(),
+                            ));
+                            self.status(self.t("Opening browser…", "Đang mở trình duyệt…"));
+                        }
+                    });
+                }
+            });
+        if !open && !self.cloud_accounts.is_empty() {
+            self.cloud_accounts.clear();
+            self.cloud.send(CloudCommand::CancelSignIn);
+            self.status(self.t("Cloud sign-in canceled", "Đã hủy đăng nhập Cloudflare"));
+        }
         self.show_account = open;
     }
     fn share_window(&mut self, ctx: &egui::Context) {

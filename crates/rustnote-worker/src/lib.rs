@@ -178,17 +178,26 @@ pub async fn fetch(mut req: Request, env: Env, _ctx: worker::Context) -> Result<
     let origin = host_origin(&req)?;
     let path = req.url()?.path().to_owned();
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let managed = owner_origin == share_origin;
     if origin == owner_origin {
         if path == "/health" && req.method() == Method::Get {
             return no_store(Response::ok("ok")?);
         }
         if !path.starts_with("/api/v1/") {
+            if managed && path.starts_with("/s/") {
+                return public_api(&mut req, &env, &segments, &share_origin).await;
+            }
             return bad(404, "not_found");
         }
         if !matches!(req.method(), Method::Get) && !origin_ok(&req, &owner_origin) {
             return bad(403, "origin");
         }
-        let Some(principal) = auth::authenticate(&req, &env).await else {
+        let principal = if managed {
+            auth::authenticate_managed(&req, &env)
+        } else {
+            auth::authenticate_access(&req, &env).await
+        };
+        let Some(principal) = principal else {
             return bad(401, "unauthorized");
         };
         return owner_api(&mut req, &env, &principal, &segments, &share_origin).await;

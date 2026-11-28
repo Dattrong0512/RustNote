@@ -1,5 +1,5 @@
 use crate::store::{Store, OFFLINE};
-use rustnote_cloud_client::{Client, Error};
+use rustnote_cloud_client::{managed, Client, Error};
 use rustnote_core::{
     attachment_digests, Attachment, NoteWrite, PasswordChange, ShareInput, ShareLink, ShareMode,
 };
@@ -15,7 +15,10 @@ use std::{
 
 pub enum CloudCommand {
     Restore,
-    SignIn(String),
+    SignIn,
+    ChooseAccount(String),
+    CancelSignIn,
+    LegacySignIn(String),
     SignOut,
     Sync(String),
     ListLinks(String),
@@ -37,6 +40,7 @@ pub enum CloudCommand {
 }
 
 pub enum CloudEvent {
+    Accounts(Vec<managed::Account>),
     SignedIn {
         workspace_id: String,
         label: String,
@@ -65,6 +69,12 @@ impl CloudWorker {
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         thread::spawn(move || {
+            let tool_dir = db_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("cloud-tools");
+            // The login may have been abandoned before an account was chosen.
+            managed::logout(&tool_dir);
             let mut store = match Store::open(db_path) {
                 Ok(s) => s,
                 Err(e) => {
@@ -128,7 +138,49 @@ impl CloudWorker {
                             }
                         }
                     }
-                    CloudCommand::SignIn(endpoint) => {
+                    CloudCommand::SignIn | CloudCommand::ChooseAccount(_) => {
+                        let result = if let CloudCommand::ChooseAccount(account_id) = command {
+                            managed::connect(&tool_dir, &account_id)
+                        } else {
+                            let preferred = store
+                                .setting("cloud_account_id")
+                                .ok()
+                                .flatten()
+                                .filter(|id| !id.is_empty());
+                            managed::sign_in(&tool_dir, preferred.as_deref())
+                        };
+                        match result {
+                            Ok(managed::SignIn::ChooseAccount(accounts)) => {
+                                Some(CloudEvent::Accounts(accounts))
+                            }
+                            Ok(managed::SignIn::Connected {
+                                client: c,
+                                identity,
+                                account_id,
+                            }) => {
+                                let id = workspace_id(c.endpoint(), &identity.subject);
+                                let label = identity.email.clone();
+                                let _ = store.upsert_workspace(
+                                    &id,
+                                    &label,
+                                    c.endpoint(),
+                                    &identity.subject,
+                                );
+                                let _ = store.set_setting("cloud_endpoint", c.endpoint());
+                                let _ = store.set_setting("cloud_subject", &identity.subject);
+                                let _ = store.set_setting("cloud_account_id", &account_id);
+                                client = Some(c);
+                                active_workspace = Some(id.clone());
+                                Some(CloudEvent::SignedIn {
+                                    workspace_id: id,
+                                    label,
+                                    open_workspace: true,
+                                })
+                            }
+                            Err(e) => Some(CloudEvent::Error(e.to_string())),
+                        }
+                    }
+                    CloudCommand::LegacySignIn(endpoint) => {
                         match Client::new(&endpoint).and_then(|mut c| {
                             let identity = c.sign_in()?;
                             Ok((c, identity))
@@ -144,6 +196,7 @@ impl CloudWorker {
                                 );
                                 let _ = store.set_setting("cloud_endpoint", c.endpoint());
                                 let _ = store.set_setting("cloud_subject", &identity.subject);
+                                let _ = store.set_setting("cloud_account_id", "");
                                 client = Some(c);
                                 active_workspace = Some(id.clone());
                                 Some(CloudEvent::SignedIn {
@@ -155,14 +208,27 @@ impl CloudWorker {
                             Err(e) => Some(CloudEvent::Error(e.to_string())),
                         }
                     }
+                    CloudCommand::CancelSignIn => {
+                        managed::logout(&tool_dir);
+                        None
+                    }
                     CloudCommand::SignOut => {
+                        managed::logout(&tool_dir);
                         if let Some(mut c) = client.take() {
                             c.sign_out();
+                        } else if let (Ok(Some(endpoint)), Ok(Some(subject))) = (
+                            store.setting("cloud_endpoint"),
+                            store.setting("cloud_subject"),
+                        ) {
+                            if let Ok(c) = Client::new(&endpoint) {
+                                c.forget_credentials(&subject);
+                            }
                         }
                         active_workspace = None;
                         retry_restore = false;
                         let _ = store.set_setting("cloud_endpoint", "");
                         let _ = store.set_setting("cloud_subject", "");
+                        let _ = store.set_setting("cloud_account_id", "");
                         Some(CloudEvent::SignedOut)
                     }
                     CloudCommand::Sync(workspace_id) => match (&mut client, &active_workspace) {

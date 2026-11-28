@@ -1,6 +1,25 @@
 # Cloudflare setup
 
-The desktop app works offline by default. To enable sync and live links, deploy the RustNote Worker in your own Cloudflare account. You need an active Cloudflare zone with two available hostnames, a Zero Trust team with Access, Node.js, and stable Rust.
+The desktop app works offline by default. Open **⋯ → Cloud account → Sign in to Cloudflare** to enable sync and live links. On first use, RustNote downloads Node.js and installs Cloudflare Wrangler in its own data folder. Wrangler opens your browser to ask permission to read your identity and account and to manage Workers and storage.
+
+RustNote creates a Worker, a D1 database for text, and a private R2 bucket for images in your Cloudflare account. It reuses the workspace when you sign in with the same Cloudflare user and account on another device. If your login can access several accounts and several are eligible, RustNote asks which one to use. Enable R2 in the Cloudflare dashboard if the account has never used it. [Wrangler login](https://developers.cloudflare.com/workers/wrangler/commands/general/#login) · [Get started with R2](https://developers.cloudflare.com/r2/get-started/)
+
+To move a local note into sync, open it and use **Sync this local note** from the Cloud account panel.
+
+## Build from source
+
+The desktop releases contain the Worker bundle. To embed it in a local build, run the following from `crates/rustnote-worker` before building the desktop app.
+
+```sh
+npm ci
+rustup target add wasm32-unknown-unknown
+cargo install worker-build --version 0.9.0 --locked
+npm run build
+```
+
+## Custom deployment with Cloudflare Access
+
+For a custom deployment, you need an active Cloudflare zone with two available hostnames, a Zero Trust team with Access, Node.js, and stable Rust.
 
 ## Configure Access
 
@@ -57,7 +76,7 @@ Use a different random value of at least 32 bytes for each secret and store both
 
 ## Connect and verify
 
-1. In RustNote, enter the API origin and start Cloudflare sign-in. Complete the email code prompt in your browser.
+1. In RustNote, open **⋯ → Cloud account → Advanced**, enter the API origin, and select **Connect existing Worker**. Complete the email code prompt in your browser.
 2. Create a test note with an image in your synced workspace. To sync an existing local note, open it and choose **Sync this local note** under **Cloud account**. Sign in on a second device and confirm you can open it.
 3. Create a read-only link and open it in a private browser window. Create an editable link with a password, save a change, and check that both desktop clients receive it.
 4. Revoke the links and reload them. Confirm their text and images are inaccessible. Reopen a local note with the network disconnected.

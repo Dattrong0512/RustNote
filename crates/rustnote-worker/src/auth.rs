@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use wasm_bindgen::prelude::*;
 use worker::{Env, Request};
 
@@ -71,7 +72,7 @@ extern "C" {
     pub fn constant_equal(a: &str, b: &str) -> bool;
 }
 
-pub async fn authenticate(req: &Request, env: &Env) -> Option<Principal> {
+pub async fn authenticate_access(req: &Request, env: &Env) -> Option<Principal> {
     let issuer = env.var("ACCESS_ISSUER").ok()?.to_string();
     let audience = env.var("ACCESS_AUDIENCE").ok()?.to_string();
     let token = req.headers().get("cf-access-jwt-assertion").ok()??;
@@ -80,4 +81,38 @@ pub async fn authenticate(req: &Request, env: &Env) -> Option<Principal> {
         .ok()?
         .as_string()?;
     serde_json::from_str(&json).ok()
+}
+
+pub fn authenticate_managed(req: &Request, env: &Env) -> Option<Principal> {
+    let subject = env.var("MANAGED_SUBJECT").ok()?.to_string();
+    let email = env.var("MANAGED_EMAIL").ok()?.to_string();
+    let expected = env.secret("MANAGED_SYNC_HASH").ok()?.to_string();
+    if subject.is_empty()
+        || subject.len() > 256
+        || email.is_empty()
+        || email.len() > 320
+        || expected.len() != 64
+        || !expected.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let header = req.headers().get("authorization").ok()??;
+    let token = header.strip_prefix("Bearer ")?;
+    // The provisioner issues a canonical 256-bit base64url token. Restricting its
+    // shape prevents arbitrary or malformed Authorization values being accepted.
+    if token.len() != 43
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    let digest = hex::encode(Sha256::digest(token.as_bytes()));
+    if !constant_equal(&digest, &expected.to_ascii_lowercase()) {
+        return None;
+    }
+    Some(Principal {
+        sub: subject,
+        email,
+    })
 }
