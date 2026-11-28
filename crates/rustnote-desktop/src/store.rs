@@ -13,8 +13,6 @@ pub const OFFLINE: &str = "offline";
 pub struct Workspace {
     pub id: String,
     pub label: String,
-    pub endpoint: Option<String>,
-    pub owner: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -25,7 +23,6 @@ pub struct Note {
     pub body: String,
     pub revision: i64,
     pub remote_revision: Option<u64>,
-    pub updated_at: i64,
     pub deleted: bool,
     pub conflict_of: Option<String>,
 }
@@ -33,7 +30,6 @@ pub struct Note {
 #[derive(Clone, Debug)]
 pub struct Asset {
     pub id: String,
-    pub note_id: String,
     pub path: PathBuf,
     pub mime: String,
 }
@@ -41,9 +37,7 @@ pub struct Asset {
 #[derive(Clone, Debug)]
 pub struct OutboxItem {
     pub id: i64,
-    pub workspace_id: String,
     pub note_id: String,
-    pub kind: String,
     pub mutation_id: String,
     pub title: String,
     pub body: String,
@@ -116,14 +110,12 @@ impl Store {
     }
 
     pub fn workspaces(&self) -> rusqlite::Result<Vec<Workspace>> {
-        let mut stmt = self.connection.prepare("SELECT id,label,endpoint,owner FROM workspaces ORDER BY CASE WHEN id='offline' THEN 0 ELSE 1 END,label")?;
+        let mut stmt = self.connection.prepare("SELECT id,label FROM workspaces ORDER BY CASE WHEN id='offline' THEN 0 ELSE 1 END,label")?;
         let result = stmt
             .query_map([], |r| {
                 Ok(Workspace {
                     id: r.get(0)?,
                     label: r.get(1)?,
-                    endpoint: r.get(2)?,
-                    owner: r.get(3)?,
                 })
             })?
             .collect();
@@ -142,13 +134,13 @@ impl Store {
     }
 
     pub fn list(&self, workspace_id: &str) -> rusqlite::Result<Vec<Note>> {
-        let mut stmt = self.connection.prepare("SELECT id,workspace_id,title,body,revision,remote_revision,updated_at,deleted,conflict_of FROM notes WHERE workspace_id=?1 AND deleted=0 ORDER BY updated_at DESC")?;
+        let mut stmt = self.connection.prepare("SELECT id,workspace_id,title,body,revision,remote_revision,deleted,conflict_of FROM notes WHERE workspace_id=?1 AND deleted=0 ORDER BY updated_at DESC")?;
         let result = stmt.query_map([workspace_id], row_note)?.collect();
         result
     }
 
     pub fn get(&self, id: &str) -> rusqlite::Result<Option<Note>> {
-        self.connection.query_row("SELECT id,workspace_id,title,body,revision,remote_revision,updated_at,deleted,conflict_of FROM notes WHERE id=?1", [id], row_note).optional()
+        self.connection.query_row("SELECT id,workspace_id,title,body,revision,remote_revision,deleted,conflict_of FROM notes WHERE id=?1", [id], row_note).optional()
     }
 
     pub fn create(&self, workspace_id: &str, title: &str) -> rusqlite::Result<Note> {
@@ -261,7 +253,6 @@ impl Store {
         )?;
         Ok(Asset {
             id,
-            note_id: note_id.to_owned(),
             path,
             mime: mime.to_owned(),
         })
@@ -270,62 +261,41 @@ impl Store {
     pub fn assets(&self, note_id: &str) -> rusqlite::Result<Vec<Asset>> {
         let mut stmt = self
             .connection
-            .prepare("SELECT id,note_id,path,mime FROM assets WHERE note_id=?1")?;
+            .prepare("SELECT id,path,mime FROM assets WHERE note_id=?1")?;
         let result = stmt
             .query_map([note_id], |r| {
                 Ok(Asset {
                     id: r.get(0)?,
-                    note_id: r.get(1)?,
-                    path: PathBuf::from(r.get::<_, String>(2)?),
-                    mime: r.get(3)?,
+                    path: PathBuf::from(r.get::<_, String>(1)?),
+                    mime: r.get(2)?,
                 })
             })?
             .collect();
         result
     }
 
-    pub fn enqueue(&self, workspace_id: &str, note_id: &str, kind: &str) -> rusqlite::Result<()> {
-        enqueue_inner(&self.connection, workspace_id, note_id, kind)
-    }
-
     pub fn pending(&self, workspace_id: &str) -> rusqlite::Result<Vec<OutboxItem>> {
-        let mut stmt=self.connection.prepare("SELECT id,workspace_id,note_id,kind,mutation_id,title,body,deleted,base_revision FROM outbox WHERE workspace_id=?1 ORDER BY id")?;
+        let mut stmt=self.connection.prepare("SELECT id,note_id,mutation_id,title,body,deleted,base_revision FROM outbox WHERE workspace_id=?1 ORDER BY id")?;
         let result = stmt
             .query_map([workspace_id], |r| {
                 Ok(OutboxItem {
                     id: r.get(0)?,
-                    workspace_id: r.get(1)?,
-                    note_id: r.get(2)?,
-                    kind: r.get(3)?,
-                    mutation_id: r.get(4)?,
-                    title: r.get(5)?,
-                    body: r.get(6)?,
-                    deleted: r.get::<_, i64>(7)? != 0,
-                    base_revision: r.get(8)?,
+                    note_id: r.get(1)?,
+                    mutation_id: r.get(2)?,
+                    title: r.get(3)?,
+                    body: r.get(4)?,
+                    deleted: r.get(5)?,
+                    base_revision: r.get(6)?,
                 })
             })?
             .collect();
         result
-    }
-
-    pub fn ack(&self, id: i64) -> rusqlite::Result<()> {
-        self.connection
-            .execute("DELETE FROM outbox WHERE id=?1", [id])?;
-        Ok(())
     }
 
     pub fn set_outbox_base(&self, id: i64, revision: u64) -> rusqlite::Result<()> {
         self.connection.execute(
             "UPDATE outbox SET base_revision=?2 WHERE id=?1 AND base_revision IS NULL",
             params![id, revision],
-        )?;
-        Ok(())
-    }
-
-    pub fn clear_pending_note(&self, workspace_id: &str, note_id: &str) -> rusqlite::Result<()> {
-        self.connection.execute(
-            "DELETE FROM outbox WHERE workspace_id=?1 AND note_id=?2",
-            params![workspace_id, note_id],
         )?;
         Ok(())
     }
@@ -403,7 +373,7 @@ impl Store {
         remote: &rustnote_core::Note,
     ) -> rusqlite::Result<String> {
         let tx = self.connection.unchecked_transaction()?;
-        let local=tx.query_row("SELECT id,workspace_id,title,body,revision,remote_revision,updated_at,deleted,conflict_of FROM notes WHERE id=?1",[&remote.id],row_note)?;
+        let local=tx.query_row("SELECT id,workspace_id,title,body,revision,remote_revision,deleted,conflict_of FROM notes WHERE id=?1",[&remote.id],row_note)?;
         if local.workspace_id != workspace_id {
             return Err(rusqlite::Error::InvalidParameterName(
                 "Remote note ID belongs to another workspace".into(),
@@ -461,9 +431,8 @@ fn row_note(r: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
         body: r.get(3)?,
         revision: r.get(4)?,
         remote_revision: r.get(5)?,
-        updated_at: r.get(6)?,
-        deleted: r.get::<_, i64>(7)? != 0,
-        conflict_of: r.get(8)?,
+        deleted: r.get(6)?,
+        conflict_of: r.get(7)?,
     })
 }
 

@@ -41,6 +41,7 @@ pub enum CloudEvent {
     SignedIn {
         workspace_id: String,
         label: String,
+        open_workspace: bool,
     },
     SignedOut,
     Synced {
@@ -48,10 +49,10 @@ pub enum CloudEvent {
         conflicts: usize,
         skipped: usize,
     },
-    Links(Vec<ShareLink>),
-    Shared(ShareLink),
-    Updated(ShareLink),
-    Revoked(String),
+    Links(String, Vec<ShareLink>),
+    Shared(String, ShareLink),
+    Updated(String, ShareLink),
+    Revoked(String, String),
     Error(String),
 }
 
@@ -74,11 +75,13 @@ impl CloudWorker {
             };
             let mut client: Option<Client> = None;
             let mut active_workspace: Option<String> = None;
+            let mut retry_restore = true;
             loop {
                 let command = match command_rx.recv_timeout(Duration::from_secs(30)) {
                     Ok(command) => command,
                     Err(RecvTimeoutError::Timeout) => match active_workspace.clone() {
                         Some(id) => CloudCommand::Sync(id),
+                        None if retry_restore => CloudCommand::Restore,
                         None => continue,
                     },
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -89,7 +92,9 @@ impl CloudWorker {
                             store.setting("cloud_endpoint"),
                             store.setting("cloud_subject"),
                         ) {
-                            (Ok(Some(endpoint)), Ok(Some(subject))) => {
+                            (Ok(Some(endpoint)), Ok(Some(subject)))
+                                if !endpoint.is_empty() && !subject.is_empty() =>
+                            {
                                 match Client::new(&endpoint).and_then(|mut c| {
                                     let identity = c.restore(&subject)?;
                                     Ok((c, identity))
@@ -108,12 +113,20 @@ impl CloudWorker {
                                         Some(CloudEvent::SignedIn {
                                             workspace_id: id,
                                             label,
+                                            open_workspace: false,
                                         })
+                                    }
+                                    Err(Error::Unauthorized) => {
+                                        retry_restore = false;
+                                        None
                                     }
                                     Err(_) => None,
                                 }
                             }
-                            _ => None,
+                            _ => {
+                                retry_restore = false;
+                                None
+                            }
                         }
                     }
                     CloudCommand::SignIn(endpoint) => {
@@ -137,6 +150,7 @@ impl CloudWorker {
                                 Some(CloudEvent::SignedIn {
                                     workspace_id: id,
                                     label,
+                                    open_workspace: true,
                                 })
                             }
                             Err(e) => Some(CloudEvent::Error(e.to_string())),
@@ -147,6 +161,7 @@ impl CloudWorker {
                             c.sign_out();
                         }
                         active_workspace = None;
+                        retry_restore = false;
                         let _ = store.set_setting("cloud_endpoint", "");
                         let _ = store.set_setting("cloud_subject", "");
                         Some(CloudEvent::SignedOut)
@@ -164,17 +179,19 @@ impl CloudWorker {
                         }
                         _ => None,
                     },
-                    CloudCommand::ListLinks(note_id) => {
-                        client.as_mut().map(|c| match c.links(&note_id) {
-                            Ok(links) => CloudEvent::Links(links),
-                            Err(e) => CloudEvent::Error(e.to_string()),
-                        })
-                    }
+                    CloudCommand::ListLinks(note_id) => Some(
+                        share_client(&store, &mut client, active_workspace.as_deref(), &note_id)
+                            .and_then(|client| client.links(&note_id))
+                            .map_or_else(
+                                |error| CloudEvent::Error(error.to_string()),
+                                |links| CloudEvent::Links(note_id, links),
+                            ),
+                    ),
                     CloudCommand::CreateLink {
                         note_id,
                         editable,
                         password,
-                    } => client.as_mut().map(|c| {
+                    } => {
                         let input = ShareInput {
                             mode: if editable {
                                 ShareMode::Editable
@@ -183,17 +200,26 @@ impl CloudWorker {
                             },
                             password,
                         };
-                        match c.create_link(&note_id, &input) {
-                            Ok(link) => CloudEvent::Shared(link),
-                            Err(e) => CloudEvent::Error(e.to_string()),
-                        }
-                    }),
+                        Some(
+                            share_client(
+                                &store,
+                                &mut client,
+                                active_workspace.as_deref(),
+                                &note_id,
+                            )
+                            .and_then(|client| client.create_link(&note_id, &input))
+                            .map_or_else(
+                                |error| CloudEvent::Error(error.to_string()),
+                                |link| CloudEvent::Shared(note_id, link),
+                            ),
+                        )
+                    }
                     CloudCommand::UpdateLink {
                         note_id,
                         link_id,
                         editable,
                         password,
-                    } => client.as_mut().map(|c| {
+                    } => {
                         let input = ShareInput {
                             mode: if editable {
                                 ShareMode::Editable
@@ -202,19 +228,28 @@ impl CloudWorker {
                             },
                             password,
                         };
-                        match c.update_link(&note_id, &link_id, &input) {
-                            Ok(link) => CloudEvent::Updated(link),
-                            Err(e) => CloudEvent::Error(e.to_string()),
-                        }
-                    }),
-                    CloudCommand::RevokeLink { note_id, link_id } => {
-                        client
-                            .as_mut()
-                            .map(|c| match c.revoke_link(&note_id, &link_id) {
-                                Ok(()) => CloudEvent::Revoked(link_id),
-                                Err(e) => CloudEvent::Error(e.to_string()),
-                            })
+                        Some(
+                            share_client(
+                                &store,
+                                &mut client,
+                                active_workspace.as_deref(),
+                                &note_id,
+                            )
+                            .and_then(|client| client.update_link(&note_id, &link_id, &input))
+                            .map_or_else(
+                                |error| CloudEvent::Error(error.to_string()),
+                                |link| CloudEvent::Updated(note_id, link),
+                            ),
+                        )
                     }
+                    CloudCommand::RevokeLink { note_id, link_id } => Some(
+                        share_client(&store, &mut client, active_workspace.as_deref(), &note_id)
+                            .and_then(|client| client.revoke_link(&note_id, &link_id))
+                            .map_or_else(
+                                |error| CloudEvent::Error(error.to_string()),
+                                |()| CloudEvent::Revoked(note_id, link_id),
+                            ),
+                    ),
                 };
                 if let Some(event) = event {
                     let _ = event_tx.send(event);
@@ -241,6 +276,25 @@ fn workspace_id(endpoint: &str, subject: &str) -> String {
         Sha256::digest(format!("{endpoint}\0{subject}"))
     )[..22]
         .to_owned()
+}
+
+fn share_client<'a>(
+    store: &Store,
+    client: &'a mut Option<Client>,
+    active_workspace: Option<&str>,
+    note_id: &str,
+) -> Result<&'a mut Client, Error> {
+    let note = store
+        .get(note_id)
+        .map_err(|error| Error::Other(error.to_string()))?
+        .filter(|note| !note.deleted)
+        .ok_or(Error::NotFound)?;
+    if active_workspace != Some(note.workspace_id.as_str()) {
+        return Err(Error::Other(
+            "Sign in to this note's cloud workspace to manage links".into(),
+        ));
+    }
+    client.as_mut().ok_or(Error::Unauthorized)
 }
 
 fn sync(

@@ -55,6 +55,12 @@ pub fn toolbar(dark: bool) -> Frame {
         .inner_margin(Margin::symmetric(17, 10))
 }
 
+pub fn editor(dark: bool) -> Frame {
+    Frame::new()
+        .fill(palette(dark).canvas)
+        .inner_margin(Margin::symmetric(36, 14))
+}
+
 pub fn accent(dark: bool) -> Color32 {
     palette(dark).accent
 }

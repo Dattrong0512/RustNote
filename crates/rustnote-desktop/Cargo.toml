@@ -11,7 +11,7 @@ path = "src/main.rs"
 [dependencies]
 eframe = { version = "0.36.2", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "accesskit", "links"] }
 egui_extras = { version = "0.36.2", default-features = false, features = ["image"] }
-arboard = { version = "3.7", default-features = true }
+arboard = { version = "3.7", features = ["wayland-data-control"] }
 egui_commonmark = "=0.25.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 rusqlite = { version = "0.37", features = ["bundled"] }

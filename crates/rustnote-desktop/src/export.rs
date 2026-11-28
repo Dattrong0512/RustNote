@@ -122,13 +122,11 @@ mod tests {
             body: format!("![ảnh](attachment:{digest})"),
             revision: 1,
             remote_revision: None,
-            updated_at: 0,
             deleted: false,
             conflict_of: None,
         };
         let asset = Asset {
             id: digest.clone(),
-            note_id: note.id.clone(),
             path: source.clone(),
             mime: "image/png".into(),
         };

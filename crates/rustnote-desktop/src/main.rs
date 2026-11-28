@@ -220,7 +220,7 @@ impl App {
         self.show_shares = false;
         self.share_links.clear();
         if let Ok(Some(note)) = self.store.get(&id) {
-            self.preview=false;
+            self.preview = false;
             self.title = note.title;
             self.body = note.body;
             self.selected = Some(id);
@@ -275,7 +275,7 @@ impl App {
             return;
         }
         self.workspace = id;
-        self.preview=false;
+        self.preview = false;
         let _ = self.store.set_setting("last_workspace", &self.workspace);
         self.selected = None;
         self.title.clear();
@@ -413,12 +413,15 @@ impl App {
                 CloudEvent::SignedIn {
                     workspace_id,
                     label,
+                    open_workspace,
                 } => {
                     self.refresh_workspaces();
                     self.status(format!("{}: {label}", self.t("Connected", "Đã kết nối")));
-                    self.choose_workspace(workspace_id.clone());
+                    if open_workspace {
+                        self.choose_workspace(workspace_id.clone());
+                        self.show_account = false;
+                    }
                     self.cloud.send(CloudCommand::Sync(workspace_id));
-                    self.show_account = false;
                 }
                 CloudEvent::SignedOut => {
                     self.choose_workspace(OFFLINE.into());
@@ -435,9 +438,15 @@ impl App {
                         if !self.dirty {
                             if let Some(id) = self.selected.clone() {
                                 if let Ok(Some(note)) = self.store.get(&id) {
-                                    self.title = note.title;
-                                    self.body = note.body;
-                                    self.editor_revision = note.revision;
+                                    if note.deleted {
+                                        self.selected = None;
+                                        self.show_shares = false;
+                                        self.share_links.clear();
+                                    } else {
+                                        self.title = note.title;
+                                        self.body = note.body;
+                                        self.editor_revision = note.revision;
+                                    }
                                 }
                             }
                         }
@@ -459,27 +468,28 @@ impl App {
                         self.status(self.t("Sync complete", "Đã đồng bộ"));
                     }
                 }
-                CloudEvent::Links(links) => {
+                CloudEvent::Links(id, links) if self.selected.as_ref() == Some(&id) => {
                     self.share_links = links;
                     self.show_shares = true;
                 }
-                CloudEvent::Shared(link) => {
+                CloudEvent::Shared(id, link) if self.selected.as_ref() == Some(&id) => {
                     self.share_links.push(link);
                     self.share_password.clear();
                     self.status(self.t("Share link created", "Đã tạo liên kết chia sẻ"));
                 }
-                CloudEvent::Updated(link) => {
+                CloudEvent::Updated(id, link) if self.selected.as_ref() == Some(&id) => {
                     if let Some(slot) = self.share_links.iter_mut().find(|l| l.id == link.id) {
                         *slot = link;
                     }
                     self.share_password.clear();
                     self.status(self.t("Share link updated", "Đã cập nhật liên kết"));
                 }
-                CloudEvent::Revoked(id) => {
-                    self.share_links.retain(|l| l.id != id);
+                CloudEvent::Revoked(id, link_id) if self.selected.as_ref() == Some(&id) => {
+                    self.share_links.retain(|l| l.id != link_id);
                     self.status(self.t("Share link revoked", "Đã thu hồi liên kết"));
                 }
                 CloudEvent::Error(message) => self.status(message),
+                _ => {}
             }
         }
     }
@@ -488,19 +498,9 @@ impl App {
         if let Some(id) = self.selected.as_ref() {
             if let Ok(assets) = self.store.assets(id) {
                 for asset in assets {
-                    let uri = format!(
-                        "bytes://{}.{}",
-                        asset.id,
-                        asset
-                            .path
-                            .extension()
-                            .and_then(|x| x.to_str())
-                            .unwrap_or("png")
-                    );
-                    if let Ok(bytes) = fs::read(&asset.path) {
-                        ctx.include_bytes(uri.clone(), bytes);
+                    if let Some(uri) = register_attachment(ctx, &asset) {
+                        body = body.replace(&format!("attachment:{}", asset.id), &uri);
                     }
-                    body = body.replace(&format!("attachment:{}", asset.id), &uri);
                 }
             }
         }
@@ -546,9 +546,12 @@ impl eframe::App for App {
             self.save();
         }
         if self.dirty {
-            ctx.request_repaint_after(
-                Duration::from_millis(650).saturating_sub(self.last_edit.elapsed()),
-            );
+            let remaining = Duration::from_millis(650).saturating_sub(self.last_edit.elapsed());
+            ctx.request_repaint_after(if remaining.is_zero() {
+                Duration::from_secs(2)
+            } else {
+                remaining
+            });
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
             self.save();
@@ -758,103 +761,104 @@ impl eframe::App for App {
                 }
             });
         });
-        egui::CentralPanel::default().show(root_ui, |ui| {
-            if self.selected.is_none() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(80.0);
-                    ui.heading(self.t(
-                        "Your notes live on this device",
-                        "Ghi chú của bạn nằm trên thiết bị này",
-                    ));
-                    ui.label(self.t(
-                        "Create a note to begin. Sign in only if you want cloud sync.",
-                        "Tạo ghi chú để bắt đầu. Chỉ đăng nhập khi bạn muốn đồng bộ đám mây.",
-                    ));
-                    if ui.button(self.t("Create note", "Tạo ghi chú")).clicked() {
-                        self.create();
-                    }
-                });
-                return;
-            }
-            let width = ui.available_width().min(860.0);
-            ui.add_space(26.0);
-            let title_response = ui.add_sized(
-                [width, 42.0],
-                egui::TextEdit::singleline(&mut self.title)
-                    .desired_width(f32::INFINITY)
-                    .font(egui::TextStyle::Heading)
-                    .frame(egui::Frame::new()),
-            );
-            if title_response.changed() {
-                self.dirty = true;
-                self.last_edit = Instant::now();
-            }
-            ui.add_space(12.0);
-            ui.separator();
-            ui.add_space(16.0);
-            if self.preview {
-                let body = self.preview_body(&ctx);
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.set_max_width(width);
-                    CommonMarkViewer::new().show(ui, &mut self.cache, &body);
-                });
-            } else {
-                let editor_id = Id::new("note_body");
-                let hint = self.t(
-                    "Start writing… Paste an image with Ctrl+V",
-                    "Bắt đầu viết… Dán ảnh bằng Ctrl+V",
-                );
-                let image_count = self
-                    .selected
-                    .as_ref()
-                    .and_then(|id| self.store.assets(id).ok())
-                    .map(|v| v.len())
-                    .unwrap_or(0);
-                let editor_height = if image_count > 0 {
-                    ui.available_height().max(260.0) - 150.0
-                } else {
-                    ui.available_height().max(260.0) - 10.0
-                };
-                let response = ui.add_sized(
-                    [width, editor_height],
-                    egui::TextEdit::multiline(&mut self.body)
-                        .id(editor_id)
+        egui::CentralPanel::default()
+            .frame(style::editor(dark))
+            .show(root_ui, |ui| {
+                if self.selected.is_none() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(80.0);
+                        ui.heading(self.t(
+                            "Your notes live on this device",
+                            "Ghi chú của bạn nằm trên thiết bị này",
+                        ));
+                        ui.label(self.t(
+                            "Create a note to begin. Sign in only if you want cloud sync.",
+                            "Tạo ghi chú để bắt đầu. Chỉ đăng nhập khi bạn muốn đồng bộ đám mây.",
+                        ));
+                        if ui.button(self.t("Create note", "Tạo ghi chú")).clicked() {
+                            self.create();
+                        }
+                    });
+                    return;
+                }
+                let width = ui.available_width().min(860.0);
+                ui.add_space(26.0);
+                let title_response = ui.add_sized(
+                    [width, 42.0],
+                    egui::TextEdit::singleline(&mut self.title)
                         .desired_width(f32::INFINITY)
-                        .font(egui::FontId::proportional(16.0))
-                        .hint_text(hint)
+                        .font(egui::FontId::proportional(28.0))
                         .frame(egui::Frame::new()),
                 );
-                if response.changed() {
+                if title_response.changed() {
                     self.dirty = true;
                     self.last_edit = Instant::now();
                 }
-                if let Some(image) = self.pending_image.take() {
-                    let range = egui::TextEdit::load_state(&ctx, editor_id)
-                        .and_then(|s| s.cursor.char_range());
-                    self.paste_image(image, range, &ctx, editor_id);
-                }
-                if image_count > 0 {
-                    ui.add_space(14.0);
-                    ui.label(
-                        egui::RichText::new(self.t("Images in this note", "Ảnh trong ghi chú"))
-                            .small()
-                            .color(style::accent(dark)),
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(16.0);
+                if self.preview {
+                    let body = self.preview_body(&ctx);
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.set_max_width(width);
+                        CommonMarkViewer::new().show(ui, &mut self.cache, &body);
+                    });
+                } else {
+                    let editor_id = Id::new("note_body");
+                    let hint = if cfg!(target_os = "macos") {
+                        self.t(
+                            "Start writing… Paste an image with ⌘V",
+                            "Bắt đầu viết… Dán ảnh bằng ⌘V",
+                        )
+                    } else {
+                        self.t(
+                            "Start writing… Paste an image with Ctrl+V",
+                            "Bắt đầu viết… Dán ảnh bằng Ctrl+V",
+                        )
+                    };
+                    let references = export::attachment_ids(&self.body);
+                    let visible_assets = self
+                        .selected
+                        .as_ref()
+                        .and_then(|id| self.store.assets(id).ok())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|asset| references.contains(&asset.id))
+                        .collect::<Vec<_>>();
+                    let editor_height = if !visible_assets.is_empty() {
+                        ui.available_height().max(260.0) - 150.0
+                    } else {
+                        ui.available_height().max(260.0) - 10.0
+                    };
+                    let response = ui.add_sized(
+                        [width, editor_height],
+                        egui::TextEdit::multiline(&mut self.body)
+                            .id(editor_id)
+                            .desired_width(f32::INFINITY)
+                            .font(egui::FontId::proportional(16.0))
+                            .hint_text(hint)
+                            .frame(egui::Frame::new()),
                     );
-                    if let Some(id) = self.selected.as_ref() {
-                        if let Ok(assets) = self.store.assets(id) {
-                            ui.horizontal_wrapped(|ui| {
-                                for asset in assets {
-                                    if let Ok(bytes) = fs::read(&asset.path) {
-                                        let uri = format!(
-                                            "bytes://{}.{}",
-                                            asset.id,
-                                            asset
-                                                .path
-                                                .extension()
-                                                .and_then(|x| x.to_str())
-                                                .unwrap_or("png")
-                                        );
-                                        ctx.include_bytes(uri.clone(), bytes);
+                    if response.changed() {
+                        self.dirty = true;
+                        self.last_edit = Instant::now();
+                    }
+                    if let Some(image) = self.pending_image.take() {
+                        let range = egui::TextEdit::load_state(&ctx, editor_id)
+                            .and_then(|s| s.cursor.char_range());
+                        self.paste_image(image, range, &ctx, editor_id);
+                    }
+                    if !visible_assets.is_empty() {
+                        ui.add_space(14.0);
+                        ui.label(
+                            egui::RichText::new(self.t("Images in this note", "Ảnh trong ghi chú"))
+                                .small()
+                                .color(style::accent(dark)),
+                        );
+                        egui::ScrollArea::horizontal().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                for asset in visible_assets {
+                                    if let Some(uri) = register_attachment(&ctx, &asset) {
                                         ui.add(
                                             egui::Image::new(uri)
                                                 .max_size(egui::vec2(120.0, 100.0)),
@@ -862,13 +866,18 @@ impl eframe::App for App {
                                     }
                                 }
                             });
-                        }
+                        });
                     }
                 }
-            }
-        });
+            });
         self.account_window(&ctx);
         self.share_window(&ctx);
+        ctx.output_mut(|output| {
+            output.commands.retain(|command| match command {
+                egui::OutputCommand::OpenUrl(request) => rustnote_core::is_safe_link(&request.url),
+                _ => true,
+            });
+        });
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -881,6 +890,19 @@ fn char_byte_index(text: &str, chars: usize) -> usize {
         .nth(chars)
         .map(|(index, _)| index)
         .unwrap_or(text.len())
+}
+
+fn register_attachment(ctx: &egui::Context, asset: &store::Asset) -> Option<String> {
+    let extension = if asset.mime == "image/jpeg" {
+        "jpg"
+    } else {
+        "png"
+    };
+    let uri = format!("bytes://{}.{}", asset.id, extension);
+    if ctx.try_load_bytes(&uri).is_err() {
+        ctx.include_bytes(uri.clone(), fs::read(&asset.path).ok()?);
+    }
+    Some(uri)
 }
 
 impl App {
@@ -1059,20 +1081,24 @@ fn main() -> eframe::Result {
         })
         .unwrap_or_else(|| Path::new(".").join("rustnote-data"));
     let db_path = data_dir.join("notes.db");
-    let mut options = eframe::NativeOptions::default();
-    options.viewport = egui::ViewportBuilder::default()
+    let mut viewport = egui::ViewportBuilder::default()
         .with_title("RustNote")
         .with_inner_size([1100.0, 700.0])
         .with_min_inner_size([700.0, 460.0]);
     let bytes = include_bytes!("../../../assets/rustnote.png");
     if let Ok(image) = image::load_from_memory(bytes) {
         let rgba = image.to_rgba8();
-        options.viewport = options.viewport.with_icon(egui::IconData {
-            rgba: rgba.clone().into_raw(),
-            width: rgba.width(),
-            height: rgba.height(),
+        let (width, height) = rgba.dimensions();
+        viewport = viewport.with_icon(egui::IconData {
+            rgba: rgba.into_raw(),
+            width,
+            height,
         });
     }
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
     eframe::run_native(
         "RustNote",
         options,
