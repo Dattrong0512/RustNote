@@ -77,8 +77,8 @@ struct App {
     workspaces: Vec<Workspace>,
     workspace: String,
     notes: Vec<Note>,
-    search_query: String,
     selected: Option<String>,
+    cloud_workspace: Option<String>,
     title: String,
     body: String,
     dirty: bool,
@@ -122,8 +122,8 @@ impl App {
             workspaces: Vec::new(),
             workspace: last_workspace,
             notes: Vec::new(),
-            search_query: String::new(),
             selected: None,
+            cloud_workspace: None,
             title: String::new(),
             body: String::new(),
             dirty: false,
@@ -244,20 +244,24 @@ impl App {
             Err(e) => self.status(e.to_string()),
         }
     }
-    fn delete(&mut self) {
-        self.save();
-        if self.dirty {
-            return;
+    fn delete(&mut self, id: &str) {
+        let selected = self.selected.as_deref() == Some(id);
+        if selected {
+            self.save();
+            if self.dirty {
+                return;
+            }
         }
-        let Some(id) = self.selected.clone() else {
-            return;
-        };
-        self.dirty = false;
-        match self.store.delete(&id) {
+        match self.store.delete(id) {
             Ok(()) => {
-                self.selected = None;
-                self.title.clear();
-                self.body.clear();
+                if selected {
+                    self.selected = None;
+                    self.title.clear();
+                    self.body.clear();
+                    self.preview = false;
+                    self.show_shares = false;
+                    self.share_links.clear();
+                }
                 self.refresh_notes();
                 if self.workspace != OFFLINE {
                     self.cloud.send(CloudCommand::Sync(self.workspace.clone()));
@@ -415,6 +419,7 @@ impl App {
                     label,
                     open_workspace,
                 } => {
+                    self.cloud_workspace = Some(workspace_id.clone());
                     self.refresh_workspaces();
                     self.status(format!("{}: {label}", self.t("Connected", "Đã kết nối")));
                     if open_workspace {
@@ -424,6 +429,7 @@ impl App {
                     self.cloud.send(CloudCommand::Sync(workspace_id));
                 }
                 CloudEvent::SignedOut => {
+                    self.cloud_workspace = None;
                     self.choose_workspace(OFFLINE.into());
                     self.refresh_workspaces();
                     self.status(self.t("Signed out", "Đã đăng xuất"));
@@ -620,17 +626,6 @@ impl eframe::App for App {
                                 ui.close();
                             }
                             ui.separator();
-                            if self.selected.is_some() {
-                                ui.menu_button(self.t("Copy to…", "Sao chép tới…"), |ui| {
-                                    for ws in self.workspaces.clone() {
-                                        if ws.id != self.workspace && ui.button(&ws.label).clicked()
-                                        {
-                                            self.copy_to(&ws.id);
-                                            ui.close();
-                                        }
-                                    }
-                                });
-                            }
                             if ui
                                 .button(if dark {
                                     self.t("Light theme", "Giao diện sáng")
@@ -643,29 +638,28 @@ impl eframe::App for App {
                                 let _ = self.store.set_setting("theme", self.theme.code());
                                 ui.close();
                             }
-                            if ui
-                                .button(if self.language == Language::English {
-                                    "Tiếng Việt"
-                                } else {
-                                    "English"
-                                })
-                                .clicked()
-                            {
-                                self.language = if self.language == Language::English {
-                                    Language::Vietnamese
-                                } else {
-                                    Language::English
-                                };
-                                let _ = self.store.set_setting("language", self.language.code());
-                                ui.close();
-                            }
-                            if self.selected.is_some()
-                                && ui.button(self.t("Delete note", "Xóa ghi chú")).clicked()
-                            {
-                                self.delete();
-                                ui.close();
-                            }
                         });
+                        let language_before = self.language;
+                        egui::ComboBox::from_id_salt("header_language")
+                            .width(94.0)
+                            .selected_text(self.t("English", "Tiếng Việt"))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.language,
+                                    Language::English,
+                                    "English",
+                                );
+                                ui.selectable_value(
+                                    &mut self.language,
+                                    Language::Vietnamese,
+                                    "Tiếng Việt",
+                                );
+                            })
+                            .response
+                            .on_hover_text(self.t("Language", "Ngôn ngữ"));
+                        if self.language != language_before {
+                            let _ = self.store.set_setting("language", self.language.code());
+                        }
                         if ui
                             .button(if self.preview {
                                 self.t("Edit", "Soạn thảo")
@@ -719,39 +713,49 @@ impl eframe::App for App {
                         }
                     });
                 });
-                ui.add_space(8.0);
-                let search_hint = self.t("Search notes…", "Tìm ghi chú…");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.search_query)
-                        .hint_text(search_hint)
-                        .desired_width(f32::INFINITY),
-                );
-                let needle = self.search_query.trim().to_lowercase();
-                ui.add_space(12.0);
-                for note in &self.notes.clone() {
-                    if !needle.is_empty()
-                        && !note.title.to_lowercase().contains(&needle)
-                        && !note.body.to_lowercase().contains(&needle)
-                    {
-                        continue;
-                    }
-                    let title = if note.title.trim().is_empty() {
-                        self.t("Untitled note", "Ghi chú mới")
-                    } else {
-                        &note.title
-                    };
-                    let label = if note.conflict_of.is_some() {
-                        format!("⚠ {title}")
-                    } else {
-                        title.to_owned()
-                    };
-                    if ui
-                        .selectable_label(self.selected.as_deref() == Some(&note.id), label)
-                        .clicked()
-                    {
-                        self.select(note.id.clone());
-                    }
-                    ui.add_space(5.0);
+                ui.add_space(10.0);
+                let mut select = None;
+                let mut delete = None;
+                let untitled = self.t("Untitled note", "Ghi chú mới");
+                let delete_text = self.t("Delete note", "Xóa ghi chú");
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for note in &self.notes {
+                            let title = if note.title.trim().is_empty() {
+                                untitled
+                            } else {
+                                &note.title
+                            };
+                            let label = if note.conflict_of.is_some() {
+                                format!("⚠ {title}")
+                            } else {
+                                title.to_owned()
+                            };
+                            ui.horizontal(|ui| {
+                                let width = (ui.available_width() - 33.0).max(20.0);
+                                let row = egui::Button::selectable(
+                                    self.selected.as_deref() == Some(&note.id),
+                                    label,
+                                )
+                                .truncate()
+                                .min_size(egui::vec2(width, 30.0));
+                                if ui.add(row).on_hover_text(title).clicked() {
+                                    select = Some(note.id.clone());
+                                }
+                                let remove = egui::Button::new("×")
+                                    .frame(false)
+                                    .min_size(egui::vec2(24.0, 28.0));
+                                if ui.add(remove).on_hover_text(delete_text).clicked() {
+                                    delete = Some(note.id.clone());
+                                }
+                            });
+                        }
+                    });
+                if let Some(id) = delete {
+                    self.delete(&id);
+                } else if let Some(id) = select {
+                    self.select(id);
                 }
             });
         egui::Panel::bottom("status").show(root_ui, |ui| {
@@ -922,6 +926,13 @@ impl App {
             ui.label(self.t("Worker URL", "Địa chỉ Worker"));ui.text_edit_singleline(&mut self.endpoint_input);
             if ui.button(self.t("Sign in with browser", "Đăng nhập bằng trình duyệt")).clicked(){self.cloud.send(CloudCommand::SignIn(self.endpoint_input.trim().to_owned()));self.status(self.t("Opening browser…", "Đang mở trình duyệt…"));}
             if ui.button(self.t("Sign out", "Đăng xuất")).clicked(){self.cloud.send(CloudCommand::SignOut);}
+            if let Some(workspace) = self.cloud_workspace.clone() {
+                if self.workspace == OFFLINE && self.selected.is_some()
+                    && ui.button(self.t("Sync this local note", "Đồng bộ ghi chú này")).clicked()
+                {
+                    self.copy_to(&workspace);
+                }
+            }
         });
         self.show_account = open;
     }

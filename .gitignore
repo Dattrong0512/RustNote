@@ -24,3 +24,4 @@
 /crates/rustnote-desktop/vendor/egui-winit/Cargo.toml.orig
 /.idea/
 /.vscode/
+/.review-*

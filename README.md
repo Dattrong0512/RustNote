@@ -2,7 +2,7 @@
 
 RustNote is a small desktop note app written in Rust. Open it and start writing offline. Notes autosave on your device.
 
-- A simple editor with search and an optional Markdown preview
+- A simple editor with an optional Markdown preview
 - Paste images into notes with Ctrl+V or Cmd+V
 - English and Vietnamese, with light and dark themes
 - Markdown, plain text, and HTML exports
