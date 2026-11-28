@@ -114,7 +114,7 @@ jobs:
           cargo build --release --locked -p rustnote-desktop --target aarch64-apple-darwin
           mkdir -p dist
           lipo -create target/x86_64-apple-darwin/release/rustnote target/aarch64-apple-darwin/release/rustnote -output dist/rustnote-universal
-          lipo -verify_arch x86_64 aarch64 dist/rustnote-universal
+          lipo dist/rustnote-universal -verify_arch x86_64 arm64
       - name: Package and ad hoc sign app
         run: |
           VERSION=0.1.0
