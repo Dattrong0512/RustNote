@@ -56,6 +56,7 @@ def is_private(path: str) -> bool:
                         ".rnote", ".rustnote", ".bak", ".tmp", ".log", ".pyc",
                         ".prompt.md", ".instructions.md", ".agent.md", ".review.md")
     return (any(part in private_dirs for part in parts[:-1])
+            or any(part.startswith(".review-") for part in parts)
             or name in private_names
             or name == ".env" or name.startswith(".env.")
             or name.startswith(".dev.vars.")

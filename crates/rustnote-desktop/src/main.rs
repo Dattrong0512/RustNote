@@ -622,7 +622,9 @@ impl eframe::App for App {
                                 && ui.button(self.t("Sync now", "Đồng bộ ngay")).clicked()
                             {
                                 self.save();
-                                self.cloud.send(CloudCommand::Sync(self.workspace.clone()));
+                                if !self.dirty {
+                                    self.cloud.send(CloudCommand::Sync(self.workspace.clone()));
+                                }
                                 ui.close();
                             }
                             ui.separator();
