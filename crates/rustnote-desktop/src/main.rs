@@ -305,7 +305,7 @@ impl App {
                 return Err(self.t("Image exceeds 5 MB", "Ảnh vượt quá 5 MB").into());
             }
             let digest = format!("{:x}", Sha256::digest(&bytes));
-            let existing = export::attachment_ids(&self.body);
+            let existing = rustnote_core::attachment_digests(&self.body);
             if !existing.contains(&digest) && existing.len() >= rustnote_core::MAX_ATTACHMENTS {
                 return Err(self.t("Too many images", "Quá nhiều ảnh").into());
             }
@@ -542,6 +542,12 @@ impl eframe::App for App {
         self.handle_cloud_events();
         let dark = self.theme == Theme::Dark;
         style::apply(&ctx, dark);
+        if self.dirty && ctx.input(|input| input.viewport().close_requested()) {
+            self.save();
+            if self.dirty {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+        }
         if self.dirty && self.last_edit.elapsed() > Duration::from_millis(650) {
             self.save();
         }
@@ -816,7 +822,7 @@ impl eframe::App for App {
                             "Bắt đầu viết… Dán ảnh bằng Ctrl+V",
                         )
                     };
-                    let references = export::attachment_ids(&self.body);
+                    let references = rustnote_core::attachment_digests(&self.body);
                     let visible_assets = self
                         .selected
                         .as_ref()

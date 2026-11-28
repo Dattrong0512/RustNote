@@ -1,9 +1,8 @@
-use crate::{
-    export::attachment_ids,
-    store::{Store, OFFLINE},
-};
+use crate::store::{Store, OFFLINE};
 use rustnote_cloud_client::{Client, Error};
-use rustnote_core::{Attachment, NoteWrite, PasswordChange, ShareInput, ShareLink, ShareMode};
+use rustnote_core::{
+    attachment_digests, Attachment, NoteWrite, PasswordChange, ShareInput, ShareLink, ShareMode,
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
@@ -328,12 +327,9 @@ fn sync(
                 revision
             };
             let assets = store.assets(&item.note_id).map_err(|e| e.to_string())?;
-            let referenced = attachment_ids(&item.body);
+            let referenced = attachment_digests(&item.body);
             let mut attachments = Vec::new();
             for digest in referenced {
-                if attachments.iter().any(|a: &Attachment| a.digest == digest) {
-                    continue;
-                }
                 let asset = assets
                     .iter()
                     .find(|a| a.id == digest)

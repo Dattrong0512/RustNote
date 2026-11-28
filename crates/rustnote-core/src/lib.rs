@@ -5,7 +5,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-pub use markdown::{is_safe_link, plain_text, render_markdown};
+pub use markdown::{attachment_digests, is_safe_link, plain_text, render_markdown};
 
 pub const MIN_SHARE_PASSWORD_CHARS: usize = 8;
 pub const MAX_SHARE_PASSWORD_BYTES: usize = 256;

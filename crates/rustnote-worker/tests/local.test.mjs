@@ -62,9 +62,9 @@ test('public shares enforce passwords, images, edits, revisions, and revocation'
       .bind(id, 'owner', noteId, mode, protectedLink ? salt : null, protectedLink ? hash : null).run();
   }
   const request = (path, init) => mf.dispatchFetch(`${base}${path}`, init);
-  const edit = (id, revision, headers = {}) => request(`/s/${id}/note`, {
+  const edit = (id, revision, headers = {}, body = `New text ![Image](attachment:${digest})`) => request(`/s/${id}/note`, {
     method: 'PATCH', headers: { origin: base, 'content-type': 'application/json', ...headers },
-    body: JSON.stringify({ title: 'Edited', body: 'New text', base_revision: revision }),
+    body: JSON.stringify({ title: 'Edited', body, base_revision: revision }),
   });
   const unlock = (id, phrase) => request(`/s/${id}/unlock`, {
     method: 'POST', headers: { origin: base, 'content-type': 'application/json' }, body: JSON.stringify({ password: phrase }),
@@ -103,6 +103,8 @@ test('public shares enforce passwords, images, edits, revisions, and revocation'
   await db.prepare('UPDATE shares SET revoked=1,version=version+1 WHERE id=?').bind(passId).run();
   assert.equal((await request(`/s/${passId}`, { headers: { cookie } })).status, 404);
   assert.equal((await request(`/s/${passId}/images/${digest}`, { headers: { cookie } })).status, 404);
+  assert.equal((await edit(passEditId, 3, { cookie: editCookie }, 'Remove the image')).status, 200);
+  assert.equal((await request(`/s/${readId}/images/${digest}`)).status, 404);
   await db.prepare('UPDATE shares SET revoked=1,version=version+1 WHERE id=?').bind(passEditId).run();
-  assert.equal((await edit(passEditId, 3, { cookie: editCookie })).status, 404);
+  assert.equal((await edit(passEditId, 4, { cookie: editCookie })).status, 404);
 });

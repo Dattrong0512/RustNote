@@ -798,21 +798,21 @@ async fn public_api(
                 return bad(400, e);
             }
             if input.base_revision != note.revision {
-                return Ok(json(&note)?.with_status(409));
+                return bad(409, "note_changed");
             }
-            let result = bind(&db, "UPDATE notes SET title=?,body=?,revision=revision+1,last_mutation_id=?,updated_at=unixepoch() WHERE owner_sub=? AND id=? AND revision=? AND deleted=0 AND EXISTS(SELECT 1 FROM shares WHERE id=? AND version=? AND revoked=0 AND mode='editable')",
-                &[s(&input.title), s(&input.body), s(&format!("share:{}", auth::random_token(12))), s(&share.owner_sub), s(&share.note_id), n(input.base_revision), s(id), n(share.version)])?.run().await?;
+            let digests = rustnote_core::attachment_digests(&input.body);
+            let attachments: Vec<_> = note
+                .attachments
+                .iter()
+                .filter(|attachment| digests.contains(&attachment.digest))
+                .collect();
+            let attachments_json = serde_json::to_string(&attachments)?;
+            let result = bind(&db, "UPDATE notes SET title=?,body=?,attachments_json=?,revision=revision+1,last_mutation_id=?,updated_at=unixepoch() WHERE owner_sub=? AND id=? AND revision=? AND deleted=0 AND EXISTS(SELECT 1 FROM shares WHERE id=? AND version=? AND revoked=0 AND mode='editable')",
+                &[s(&input.title), s(&input.body), s(&attachments_json), s(&format!("share:{}", auth::random_token(12))), s(&share.owner_sub), s(&share.note_id), n(input.base_revision), s(id), n(share.version)])?.run().await?;
             if result.meta()?.and_then(|m| m.changes).unwrap_or(0) == 0 {
-                return match load_note(&db, &share.owner_sub, &share.note_id).await? {
-                    Some(current) => Ok(json(&current)?.with_status(409)),
-                    None => bad(404, "not_found"),
-                };
+                return bad(409, "note_or_link_changed");
             }
-            json(
-                &load_note(&db, &share.owner_sub, &share.note_id)
-                    .await?
-                    .ok_or(Error::RustError("note missing".into()))?,
-            )
+            json(&serde_json::json!({ "revision": input.base_revision + 1 }))
         }
         _ => bad(404, "not_found"),
     }

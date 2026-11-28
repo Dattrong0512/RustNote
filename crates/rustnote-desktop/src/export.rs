@@ -1,6 +1,6 @@
 use crate::store::{Asset, Note};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use pulldown_cmark::{Event, Parser, Tag};
+use rustnote_core::attachment_digests;
 use std::{fs, path::Path};
 
 pub enum Format {
@@ -21,7 +21,8 @@ pub fn export(note: &Note, assets: &[Asset], path: &Path, format: Format) -> Res
                 .unwrap_or_else(|| Path::new("."))
                 .join(&asset_dir_name);
             let mut body = note.body.clone();
-            for asset in assets {
+            let references = attachment_digests(&note.body);
+            for asset in assets.iter().filter(|asset| references.contains(&asset.id)) {
                 let ext = asset
                     .path
                     .extension()
@@ -90,18 +91,6 @@ fn escape_heading(value: &str) -> String {
         escaped.push(ch);
     }
     escaped
-}
-
-pub fn attachment_ids(markdown: &str) -> Vec<String> {
-    let mut ids = Vec::new();
-    for event in Parser::new(markdown) {
-        if let Event::Start(Tag::Image { dest_url, .. }) = event {
-            if let Some(id) = dest_url.strip_prefix("attachment:") {
-                ids.push(id.to_owned());
-            }
-        }
-    }
-    ids
 }
 
 #[cfg(test)]

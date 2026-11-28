@@ -14,6 +14,20 @@ pub fn is_safe_link(destination: &str) -> bool {
     Url::parse(destination).is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "mailto"))
 }
 
+pub fn attachment_digests(markdown: &str) -> Vec<String> {
+    let mut digests = Vec::new();
+    for event in events(markdown) {
+        if let Event::Start(Tag::Image { dest_url, .. }) = event
+            && let Some(digest) = dest_url.strip_prefix("attachment:")
+            && valid_digest(digest)
+            && !digests.iter().any(|existing| existing == digest)
+        {
+            digests.push(digest.to_owned());
+        }
+    }
+    digests
+}
+
 pub fn render_markdown(
     markdown: &str,
     mut image_url: impl FnMut(&str) -> Option<String>,
