@@ -1,0 +1,1094 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod cloud;
+mod export;
+mod store;
+mod style;
+
+use cloud::{CloudCommand, CloudEvent, CloudWorker};
+use eframe::egui;
+use eframe::egui::{
+    text::{CCursor, CCursorRange},
+    Id,
+};
+use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+use store::{Note, Store, Workspace, OFFLINE};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Language {
+    English,
+    Vietnamese,
+}
+impl Language {
+    fn from_setting(value: Option<String>) -> Self {
+        if value.as_deref() == Some("vi") {
+            Self::Vietnamese
+        } else {
+            Self::English
+        }
+    }
+    fn code(self) -> &'static str {
+        if self == Self::Vietnamese {
+            "vi"
+        } else {
+            "en"
+        }
+    }
+    fn text(self, en: &'static str, vi: &'static str) -> &'static str {
+        if self == Self::Vietnamese {
+            vi
+        } else {
+            en
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Theme {
+    Dark,
+    Light,
+}
+impl Theme {
+    fn from_setting(value: Option<String>) -> Self {
+        if value.as_deref() == Some("dark") {
+            Self::Dark
+        } else {
+            Self::Light
+        }
+    }
+    fn code(self) -> &'static str {
+        if self == Self::Dark {
+            "dark"
+        } else {
+            "light"
+        }
+    }
+}
+
+struct App {
+    store: Store,
+    cloud: CloudWorker,
+    workspaces: Vec<Workspace>,
+    workspace: String,
+    notes: Vec<Note>,
+    search_query: String,
+    selected: Option<String>,
+    title: String,
+    body: String,
+    dirty: bool,
+    editor_revision: i64,
+    last_edit: Instant,
+    language: Language,
+    theme: Theme,
+    preview: bool,
+    cache: CommonMarkCache,
+    message: String,
+    endpoint_input: String,
+    show_account: bool,
+    show_shares: bool,
+    share_password: String,
+    share_password_action: u8,
+    share_editable: bool,
+    share_links: Vec<rustnote_core::ShareLink>,
+    pending_image: Option<(u32, u32, Vec<u8>)>,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>, db_path: PathBuf) -> Result<Self, String> {
+        let store = Store::open(&db_path).map_err(|e| e.to_string())?;
+        let language =
+            Language::from_setting(store.setting("language").map_err(|e| e.to_string())?);
+        let theme = Theme::from_setting(store.setting("theme").map_err(|e| e.to_string())?);
+        setup_fonts(&cc.egui_ctx);
+        egui_extras::install_image_loaders(&cc.egui_ctx);
+        let cloud = CloudWorker::spawn(db_path.clone(), cc.egui_ctx.clone());
+        let endpoint_input = store
+            .setting("cloud_endpoint")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let last_workspace = store
+            .setting("last_workspace")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| OFFLINE.into());
+        let mut app = Self {
+            workspaces: Vec::new(),
+            workspace: last_workspace,
+            notes: Vec::new(),
+            search_query: String::new(),
+            selected: None,
+            title: String::new(),
+            body: String::new(),
+            dirty: false,
+            editor_revision: 0,
+            last_edit: Instant::now(),
+            language,
+            theme,
+            preview: false,
+            cache: CommonMarkCache::default(),
+            message: String::new(),
+            endpoint_input,
+            show_account: false,
+            show_shares: false,
+            share_password: String::new(),
+            share_password_action: 0,
+            share_editable: false,
+            share_links: Vec::new(),
+            pending_image: None,
+            store,
+            cloud,
+        };
+        app.refresh_workspaces();
+        if !app.workspaces.iter().any(|ws| ws.id == app.workspace) {
+            app.workspace = OFFLINE.into();
+        }
+        app.refresh_notes();
+        app.cloud.send(CloudCommand::Restore);
+        Ok(app)
+    }
+
+    fn t(&self, en: &'static str, vi: &'static str) -> &'static str {
+        self.language.text(en, vi)
+    }
+    fn status(&mut self, text: impl Into<String>) {
+        self.message = text.into();
+    }
+    fn refresh_workspaces(&mut self) {
+        match self.store.workspaces() {
+            Ok(v) => self.workspaces = v,
+            Err(e) => self.status(e.to_string()),
+        }
+    }
+    fn refresh_notes(&mut self) {
+        match self.store.list(&self.workspace) {
+            Ok(v) => self.notes = v,
+            Err(e) => self.status(e.to_string()),
+        }
+    }
+    fn selected_note(&self) -> Option<&Note> {
+        self.notes
+            .iter()
+            .find(|n| Some(&n.id) == self.selected.as_ref())
+    }
+    fn save(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        if let Some(id) = self.selected.clone() {
+            if let Err(message) = rustnote_core::validate_note_text(&self.title, &self.body) {
+                self.status(message);
+                return;
+            }
+            match self
+                .store
+                .save_draft(&id, &self.title, &self.body, self.editor_revision)
+            {
+                Ok(saved) => {
+                    self.dirty = false;
+                    self.refresh_notes();
+                    if let Ok(Some(note)) = self.store.get(&id) {
+                        self.editor_revision = note.revision;
+                        if !saved {
+                            self.title = note.title;
+                            self.body = note.body;
+                            self.status(self.t(
+                                "Your draft was saved as a conflict copy on this device",
+                                "Bản nháp đã được lưu thành bản sao xung đột trên thiết bị",
+                            ));
+                        }
+                    }
+                    if self.workspace != OFFLINE {
+                        self.cloud.send(CloudCommand::Sync(self.workspace.clone()));
+                    }
+                }
+                Err(e) => self.status(e.to_string()),
+            }
+        }
+    }
+    fn select(&mut self, id: String) {
+        self.save();
+        if self.dirty {
+            return;
+        }
+        self.show_shares = false;
+        self.share_links.clear();
+        if let Ok(Some(note)) = self.store.get(&id) {
+            self.preview=false;
+            self.title = note.title;
+            self.body = note.body;
+            self.selected = Some(id);
+            self.editor_revision = note.revision;
+            self.dirty = false;
+            self.cache = CommonMarkCache::default();
+        }
+    }
+    fn create(&mut self) {
+        self.save();
+        if self.dirty {
+            return;
+        }
+        let title = self.t("Untitled note", "Ghi chú mới");
+        match self.store.create(&self.workspace, title) {
+            Ok(note) => {
+                let id = note.id;
+                self.refresh_notes();
+                self.select(id);
+            }
+            Err(e) => self.status(e.to_string()),
+        }
+    }
+    fn delete(&mut self) {
+        self.save();
+        if self.dirty {
+            return;
+        }
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        self.dirty = false;
+        match self.store.delete(&id) {
+            Ok(()) => {
+                self.selected = None;
+                self.title.clear();
+                self.body.clear();
+                self.refresh_notes();
+                if self.workspace != OFFLINE {
+                    self.cloud.send(CloudCommand::Sync(self.workspace.clone()));
+                }
+            }
+            Err(e) => self.status(e.to_string()),
+        }
+    }
+    fn choose_workspace(&mut self, id: String) {
+        if self.workspace == id {
+            return;
+        }
+        self.save();
+        if self.dirty {
+            return;
+        }
+        self.workspace = id;
+        self.preview=false;
+        let _ = self.store.set_setting("last_workspace", &self.workspace);
+        self.selected = None;
+        self.title.clear();
+        self.body.clear();
+        self.refresh_notes();
+    }
+    fn paste_image(
+        &mut self,
+        image: (u32, u32, Vec<u8>),
+        range: Option<CCursorRange>,
+        ctx: &egui::Context,
+        editor_id: Id,
+    ) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let result = (|| -> Result<(String, usize), String> {
+            let (width, height, rgba) = image;
+            let pixels =
+                image::RgbaImage::from_raw(width, height, rgba).ok_or("Invalid clipboard image")?;
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(pixels)
+                .write_to(&mut out, image::ImageFormat::Png)
+                .map_err(|e| e.to_string())?;
+            let bytes = out.into_inner();
+            if bytes.len() as u64 > rustnote_core::MAX_IMAGE_BYTES {
+                return Err(self.t("Image exceeds 5 MB", "Ảnh vượt quá 5 MB").into());
+            }
+            let digest = format!("{:x}", Sha256::digest(&bytes));
+            let existing = export::attachment_ids(&self.body);
+            if !existing.contains(&digest) && existing.len() >= rustnote_core::MAX_ATTACHMENTS {
+                return Err(self.t("Too many images", "Quá nhiều ảnh").into());
+            }
+            let snippet = format!(
+                "\n![{}](attachment:{})\n",
+                self.t("Pasted image", "Ảnh đã dán"),
+                digest
+            );
+            let (start, end) = range
+                .map(|r| {
+                    let r = r.as_sorted_char_range();
+                    (r.start.into(), r.end.into())
+                })
+                .unwrap_or_else(|| {
+                    let n = self.body.chars().count();
+                    (n, n)
+                });
+            let start_byte = char_byte_index(&self.body, start);
+            let end_byte = char_byte_index(&self.body, end);
+            if self.body.len() - end_byte + start_byte + snippet.len()
+                > rustnote_core::MAX_BODY_BYTES
+            {
+                return Err(self
+                    .t(
+                        "Note exceeds size limit",
+                        "Ghi chú vượt quá giới hạn dung lượng",
+                    )
+                    .into());
+            }
+            self.store
+                .add_image(&id, &bytes, "image/png")
+                .map_err(|e| e.to_string())?;
+            self.body.replace_range(start_byte..end_byte, &snippet);
+            Ok((snippet.clone(), start + snippet.chars().count()))
+        })();
+        match result {
+            Ok((_snippet, cursor)) => {
+                self.dirty = true;
+                self.last_edit = Instant::now();
+                if let Some(mut state) = egui::TextEdit::load_state(ctx, editor_id) {
+                    state
+                        .cursor
+                        .set_char_range(Some(CCursorRange::one(CCursor::new(cursor))));
+                    state.store(ctx, editor_id);
+                }
+                ctx.request_repaint();
+            }
+            Err(e) => self.status(e),
+        }
+    }
+    fn export(&mut self, format: export::Format) {
+        self.save();
+        if self.dirty {
+            return;
+        }
+        let Some(note) = self.selected_note().cloned() else {
+            return;
+        };
+        let (ext, label) = match format {
+            export::Format::Markdown => ("md", "Markdown"),
+            export::Format::Text => ("txt", "Text"),
+            export::Format::Html => ("html", "HTML"),
+        };
+        let filename = safe_filename(&note.title, ext);
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&filename)
+            .add_filter(label, &[ext])
+            .save_file()
+        else {
+            return;
+        };
+        match self
+            .store
+            .assets(&note.id)
+            .map_err(|e| e.to_string())
+            .and_then(|assets| export::export(&note, &assets, &path, format))
+        {
+            Ok(()) => self.status(self.t("Exported", "Đã xuất")),
+            Err(e) => self.status(e),
+        }
+    }
+    fn copy_to(&mut self, target: &str) {
+        self.save();
+        if self.dirty {
+            return;
+        }
+        let Some(note) = self.selected_note().cloned() else {
+            return;
+        };
+        match self.store.copy_to(&note, target) {
+            Ok(copy) => {
+                self.status(self.t("Copied note", "Đã sao chép ghi chú"));
+                self.choose_workspace(target.to_owned());
+                self.select(copy.id);
+                if target != OFFLINE {
+                    self.cloud.send(CloudCommand::Sync(target.to_owned()));
+                }
+            }
+            Err(e) => self.status(e.to_string()),
+        }
+    }
+    fn handle_cloud_events(&mut self) {
+        while let Some(event) = self.cloud.try_recv() {
+            match event {
+                CloudEvent::SignedIn {
+                    workspace_id,
+                    label,
+                } => {
+                    self.refresh_workspaces();
+                    self.status(format!("{}: {label}", self.t("Connected", "Đã kết nối")));
+                    self.choose_workspace(workspace_id.clone());
+                    self.cloud.send(CloudCommand::Sync(workspace_id));
+                    self.show_account = false;
+                }
+                CloudEvent::SignedOut => {
+                    self.choose_workspace(OFFLINE.into());
+                    self.refresh_workspaces();
+                    self.status(self.t("Signed out", "Đã đăng xuất"));
+                }
+                CloudEvent::Synced {
+                    workspace_id,
+                    conflicts,
+                    skipped,
+                } => {
+                    if self.workspace == workspace_id {
+                        self.refresh_notes();
+                        if !self.dirty {
+                            if let Some(id) = self.selected.clone() {
+                                if let Ok(Some(note)) = self.store.get(&id) {
+                                    self.title = note.title;
+                                    self.body = note.body;
+                                    self.editor_revision = note.revision;
+                                }
+                            }
+                        }
+                    }
+                    if skipped > 0 {
+                        self.status(format!(
+                            "{}: {skipped}",
+                            self.t("Notes need attention", "Ghi chú cần kiểm tra")
+                        ));
+                    } else if conflicts > 0 {
+                        self.status(format!(
+                            "{}: {conflicts}",
+                            self.t(
+                                "Conflict copies saved offline",
+                                "Bản sao xung đột đã lưu trên máy"
+                            )
+                        ));
+                    } else {
+                        self.status(self.t("Sync complete", "Đã đồng bộ"));
+                    }
+                }
+                CloudEvent::Links(links) => {
+                    self.share_links = links;
+                    self.show_shares = true;
+                }
+                CloudEvent::Shared(link) => {
+                    self.share_links.push(link);
+                    self.share_password.clear();
+                    self.status(self.t("Share link created", "Đã tạo liên kết chia sẻ"));
+                }
+                CloudEvent::Updated(link) => {
+                    if let Some(slot) = self.share_links.iter_mut().find(|l| l.id == link.id) {
+                        *slot = link;
+                    }
+                    self.share_password.clear();
+                    self.status(self.t("Share link updated", "Đã cập nhật liên kết"));
+                }
+                CloudEvent::Revoked(id) => {
+                    self.share_links.retain(|l| l.id != id);
+                    self.status(self.t("Share link revoked", "Đã thu hồi liên kết"));
+                }
+                CloudEvent::Error(message) => self.status(message),
+            }
+        }
+    }
+    fn preview_body(&self, ctx: &egui::Context) -> String {
+        let mut body = self.body.clone();
+        if let Some(id) = self.selected.as_ref() {
+            if let Ok(assets) = self.store.assets(id) {
+                for asset in assets {
+                    let uri = format!(
+                        "bytes://{}.{}",
+                        asset.id,
+                        asset
+                            .path
+                            .extension()
+                            .and_then(|x| x.to_str())
+                            .unwrap_or("png")
+                    );
+                    if let Ok(bytes) = fs::read(&asset.path) {
+                        ctx.include_bytes(uri.clone(), bytes);
+                    }
+                    body = body.replace(&format!("attachment:{}", asset.id), &uri);
+                }
+            }
+        }
+        body
+    }
+}
+
+impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if self.preview
+            || self.selected.is_none()
+            || ctx.memory(|m| m.focused()) != Some(Id::new("note_body"))
+        {
+            return;
+        }
+        let has_paste = input
+            .events
+            .iter()
+            .any(|event| matches!(event, egui::Event::Paste(_)));
+        if !has_paste {
+            return;
+        }
+        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+            if let Ok(image) = clipboard.get_image() {
+                let width = image.width as u32;
+                let height = image.height as u32;
+                if width == 0 || height == 0 || width as u64 * height as u64 > 50_000_000 {
+                    return;
+                }
+                self.pending_image = Some((width, height, image.bytes.into_owned()));
+                input
+                    .events
+                    .retain(|event| !matches!(event, egui::Event::Paste(_)));
+            }
+        }
+    }
+    fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = root_ui.ctx().clone();
+        self.handle_cloud_events();
+        let dark = self.theme == Theme::Dark;
+        style::apply(&ctx, dark);
+        if self.dirty && self.last_edit.elapsed() > Duration::from_millis(650) {
+            self.save();
+        }
+        if self.dirty {
+            ctx.request_repaint_after(
+                Duration::from_millis(650).saturating_sub(self.last_edit.elapsed()),
+            );
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
+            self.save();
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::N)) {
+            self.create();
+        }
+
+        egui::Panel::top("toolbar")
+            .frame(style::toolbar(dark))
+            .show(root_ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("RustNote")
+                            .size(19.0)
+                            .strong()
+                            .color(style::accent(dark)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.menu_button("···", |ui| {
+                            if ui.button(self.t("Save", "Lưu")).clicked() {
+                                self.save();
+                                ui.close();
+                            }
+                            ui.menu_button(self.t("Export", "Xuất"), |ui| {
+                                if ui.button("Markdown (.md)").clicked() {
+                                    self.export(export::Format::Markdown);
+                                    ui.close();
+                                }
+                                if ui.button("Text (.txt)").clicked() {
+                                    self.export(export::Format::Text);
+                                    ui.close();
+                                }
+                                if ui.button("HTML (.html)").clicked() {
+                                    self.export(export::Format::Html);
+                                    ui.close();
+                                }
+                            });
+                            if self.workspace != OFFLINE
+                                && self.selected.is_some()
+                                && ui.button(self.t("Share", "Chia sẻ")).clicked()
+                            {
+                                if let Some(id) = self.selected.clone() {
+                                    self.cloud.send(CloudCommand::ListLinks(id));
+                                }
+                                ui.close();
+                            }
+                            if ui
+                                .button(self.t("Cloud account", "Tài khoản đám mây"))
+                                .clicked()
+                            {
+                                self.show_account = true;
+                                ui.close();
+                            }
+                            if self.workspace != OFFLINE
+                                && ui.button(self.t("Sync now", "Đồng bộ ngay")).clicked()
+                            {
+                                self.save();
+                                self.cloud.send(CloudCommand::Sync(self.workspace.clone()));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if self.selected.is_some() {
+                                ui.menu_button(self.t("Copy to…", "Sao chép tới…"), |ui| {
+                                    for ws in self.workspaces.clone() {
+                                        if ws.id != self.workspace && ui.button(&ws.label).clicked()
+                                        {
+                                            self.copy_to(&ws.id);
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            }
+                            if ui
+                                .button(if dark {
+                                    self.t("Light theme", "Giao diện sáng")
+                                } else {
+                                    self.t("Dark theme", "Giao diện tối")
+                                })
+                                .clicked()
+                            {
+                                self.theme = if dark { Theme::Light } else { Theme::Dark };
+                                let _ = self.store.set_setting("theme", self.theme.code());
+                                ui.close();
+                            }
+                            if ui
+                                .button(if self.language == Language::English {
+                                    "Tiếng Việt"
+                                } else {
+                                    "English"
+                                })
+                                .clicked()
+                            {
+                                self.language = if self.language == Language::English {
+                                    Language::Vietnamese
+                                } else {
+                                    Language::English
+                                };
+                                let _ = self.store.set_setting("language", self.language.code());
+                                ui.close();
+                            }
+                            if self.selected.is_some()
+                                && ui.button(self.t("Delete note", "Xóa ghi chú")).clicked()
+                            {
+                                self.delete();
+                                ui.close();
+                            }
+                        });
+                        if ui
+                            .button(if self.preview {
+                                self.t("Edit", "Soạn thảo")
+                            } else {
+                                self.t("Preview", "Xem trước")
+                            })
+                            .clicked()
+                        {
+                            self.preview = !self.preview;
+                        }
+                    });
+                });
+            });
+        egui::Panel::left("sidebar")
+            .min_size(190.0)
+            .default_size(235.0)
+            .frame(style::sidebar(dark))
+            .show(root_ui, |ui| {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(self.t("WORKSPACES", "KHÔNG GIAN"))
+                        .small()
+                        .strong()
+                        .color(style::accent(dark)),
+                );
+                ui.add_space(8.0);
+                let workspaces = self.workspaces.clone();
+                for ws in workspaces {
+                    let label = if ws.id == OFFLINE {
+                        self.t("On this device", "Trên thiết bị").to_owned()
+                    } else {
+                        ws.label
+                    };
+                    if ui
+                        .selectable_label(self.workspace == ws.id, label)
+                        .clicked()
+                    {
+                        self.choose_workspace(ws.id);
+                    }
+                }
+                ui.add_space(22.0);
+                ui.horizontal(|ui| {
+                    ui.heading(self.t("Notes", "Ghi chú"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button("+")
+                            .on_hover_text(self.t("New note", "Ghi chú mới"))
+                            .clicked()
+                        {
+                            self.create();
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                let search_hint = self.t("Search notes…", "Tìm ghi chú…");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.search_query)
+                        .hint_text(search_hint)
+                        .desired_width(f32::INFINITY),
+                );
+                let needle = self.search_query.trim().to_lowercase();
+                ui.add_space(12.0);
+                for note in &self.notes.clone() {
+                    if !needle.is_empty()
+                        && !note.title.to_lowercase().contains(&needle)
+                        && !note.body.to_lowercase().contains(&needle)
+                    {
+                        continue;
+                    }
+                    let title = if note.title.trim().is_empty() {
+                        self.t("Untitled note", "Ghi chú mới")
+                    } else {
+                        &note.title
+                    };
+                    let label = if note.conflict_of.is_some() {
+                        format!("⚠ {title}")
+                    } else {
+                        title.to_owned()
+                    };
+                    if ui
+                        .selectable_label(self.selected.as_deref() == Some(&note.id), label)
+                        .clicked()
+                    {
+                        self.select(note.id.clone());
+                    }
+                    ui.add_space(5.0);
+                }
+            });
+        egui::Panel::bottom("status").show(root_ui, |ui| {
+            ui.horizontal(|ui| {
+                if self.dirty {
+                    ui.label(self.t("Unsaved…", "Chưa lưu…"));
+                } else {
+                    ui.label(self.t("Saved locally", "Đã lưu trên máy"));
+                }
+                if !self.message.is_empty() {
+                    ui.separator();
+                    ui.label(&self.message);
+                }
+            });
+        });
+        egui::CentralPanel::default().show(root_ui, |ui| {
+            if self.selected.is_none() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(80.0);
+                    ui.heading(self.t(
+                        "Your notes live on this device",
+                        "Ghi chú của bạn nằm trên thiết bị này",
+                    ));
+                    ui.label(self.t(
+                        "Create a note to begin. Sign in only if you want cloud sync.",
+                        "Tạo ghi chú để bắt đầu. Chỉ đăng nhập khi bạn muốn đồng bộ đám mây.",
+                    ));
+                    if ui.button(self.t("Create note", "Tạo ghi chú")).clicked() {
+                        self.create();
+                    }
+                });
+                return;
+            }
+            let width = ui.available_width().min(860.0);
+            ui.add_space(26.0);
+            let title_response = ui.add_sized(
+                [width, 42.0],
+                egui::TextEdit::singleline(&mut self.title)
+                    .desired_width(f32::INFINITY)
+                    .font(egui::TextStyle::Heading)
+                    .frame(egui::Frame::new()),
+            );
+            if title_response.changed() {
+                self.dirty = true;
+                self.last_edit = Instant::now();
+            }
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(16.0);
+            if self.preview {
+                let body = self.preview_body(&ctx);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.set_max_width(width);
+                    CommonMarkViewer::new().show(ui, &mut self.cache, &body);
+                });
+            } else {
+                let editor_id = Id::new("note_body");
+                let hint = self.t(
+                    "Start writing… Paste an image with Ctrl+V",
+                    "Bắt đầu viết… Dán ảnh bằng Ctrl+V",
+                );
+                let image_count = self
+                    .selected
+                    .as_ref()
+                    .and_then(|id| self.store.assets(id).ok())
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                let editor_height = if image_count > 0 {
+                    ui.available_height().max(260.0) - 150.0
+                } else {
+                    ui.available_height().max(260.0) - 10.0
+                };
+                let response = ui.add_sized(
+                    [width, editor_height],
+                    egui::TextEdit::multiline(&mut self.body)
+                        .id(editor_id)
+                        .desired_width(f32::INFINITY)
+                        .font(egui::FontId::proportional(16.0))
+                        .hint_text(hint)
+                        .frame(egui::Frame::new()),
+                );
+                if response.changed() {
+                    self.dirty = true;
+                    self.last_edit = Instant::now();
+                }
+                if let Some(image) = self.pending_image.take() {
+                    let range = egui::TextEdit::load_state(&ctx, editor_id)
+                        .and_then(|s| s.cursor.char_range());
+                    self.paste_image(image, range, &ctx, editor_id);
+                }
+                if image_count > 0 {
+                    ui.add_space(14.0);
+                    ui.label(
+                        egui::RichText::new(self.t("Images in this note", "Ảnh trong ghi chú"))
+                            .small()
+                            .color(style::accent(dark)),
+                    );
+                    if let Some(id) = self.selected.as_ref() {
+                        if let Ok(assets) = self.store.assets(id) {
+                            ui.horizontal_wrapped(|ui| {
+                                for asset in assets {
+                                    if let Ok(bytes) = fs::read(&asset.path) {
+                                        let uri = format!(
+                                            "bytes://{}.{}",
+                                            asset.id,
+                                            asset
+                                                .path
+                                                .extension()
+                                                .and_then(|x| x.to_str())
+                                                .unwrap_or("png")
+                                        );
+                                        ctx.include_bytes(uri.clone(), bytes);
+                                        ui.add(
+                                            egui::Image::new(uri)
+                                                .max_size(egui::vec2(120.0, 100.0)),
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        });
+        self.account_window(&ctx);
+        self.share_window(&ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save();
+    }
+}
+
+fn char_byte_index(text: &str, chars: usize) -> usize {
+    text.char_indices()
+        .nth(chars)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len())
+}
+
+impl App {
+    fn account_window(&mut self, ctx: &egui::Context) {
+        if !self.show_account {
+            return;
+        }
+        let mut open = self.show_account;
+        egui::Window::new(self.t("Cloud account", "Tài khoản đám mây")).open(&mut open).show(ctx,|ui|{
+            ui.label(self.t("Cloud sync is optional. Your offline notes stay on this device until you copy them to a cloud workspace.","Đồng bộ đám mây là tùy chọn. Ghi chú ngoại tuyến vẫn trên thiết bị cho tới khi bạn sao chép chúng vào không gian đám mây."));
+            ui.label(self.t("Worker URL", "Địa chỉ Worker"));ui.text_edit_singleline(&mut self.endpoint_input);
+            if ui.button(self.t("Sign in with browser", "Đăng nhập bằng trình duyệt")).clicked(){self.cloud.send(CloudCommand::SignIn(self.endpoint_input.trim().to_owned()));self.status(self.t("Opening browser…", "Đang mở trình duyệt…"));}
+            if ui.button(self.t("Sign out", "Đăng xuất")).clicked(){self.cloud.send(CloudCommand::SignOut);}
+        });
+        self.show_account = open;
+    }
+    fn share_window(&mut self, ctx: &egui::Context) {
+        if !self.show_shares {
+            return;
+        }
+        let mut open = self.show_shares;
+        egui::Window::new(self.t("Share links", "Liên kết chia sẻ"))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                let editing_label = self.t("Allow editing", "Cho phép chỉnh sửa");
+                ui.checkbox(&mut self.share_editable, editing_label);
+                let keep = self.t("Keep existing", "Giữ hiện tại");
+                let clear = self.t("No password", "Không có mật khẩu");
+                let set = self.t("Set password", "Đặt mật khẩu");
+                egui::ComboBox::from_label(self.t("Password", "Mật khẩu"))
+                    .selected_text(match self.share_password_action {
+                        0 => keep,
+                        1 => clear,
+                        _ => set,
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.share_password_action, 0, keep);
+                        ui.selectable_value(&mut self.share_password_action, 1, clear);
+                        ui.selectable_value(&mut self.share_password_action, 2, set);
+                    });
+                if self.share_password_action == 2 {
+                    ui.label(self.t("At least 8 characters", "Ít nhất 8 ký tự"));
+                    ui.add(egui::TextEdit::singleline(&mut self.share_password).password(true));
+                }
+                if ui.button(self.t("Create link", "Tạo liên kết")).clicked() {
+                    if let Some(id) = self.selected.clone() {
+                        let password = if self.share_password_action == 2 {
+                            rustnote_core::PasswordChange::Set(self.share_password.clone())
+                        } else {
+                            rustnote_core::PasswordChange::Clear
+                        };
+                        self.cloud.send(CloudCommand::CreateLink {
+                            note_id: id,
+                            editable: self.share_editable,
+                            password,
+                        });
+                    }
+                }
+                ui.separator();
+                for link in self.share_links.clone() {
+                    ui.horizontal(|ui| {
+                        ui.hyperlink_to(&link.url, &link.url);
+                        if ui.button(self.t("Copy", "Sao chép")).clicked() {
+                            ui.ctx().copy_text(link.url.clone());
+                        }
+                        if ui.button(self.t("Update", "Cập nhật")).clicked() {
+                            if let Some(id) = self.selected.clone() {
+                                let password = match self.share_password_action {
+                                    1 => rustnote_core::PasswordChange::Clear,
+                                    2 => rustnote_core::PasswordChange::Set(
+                                        self.share_password.clone(),
+                                    ),
+                                    _ => rustnote_core::PasswordChange::Keep,
+                                };
+                                self.cloud.send(CloudCommand::UpdateLink {
+                                    note_id: id,
+                                    link_id: link.id.clone(),
+                                    editable: self.share_editable,
+                                    password,
+                                });
+                            }
+                        }
+                        if ui.button(self.t("Revoke", "Thu hồi")).clicked() {
+                            if let Some(id) = self.selected.clone() {
+                                self.cloud.send(CloudCommand::RevokeLink {
+                                    note_id: id,
+                                    link_id: link.id,
+                                });
+                            }
+                        }
+                    });
+                }
+            });
+        self.show_shares = open;
+    }
+}
+
+fn safe_filename(title: &str, ext: &str) -> String {
+    let s: String = title
+        .chars()
+        .filter(|c| !"<>:\"/\\|?*".contains(*c) && !c.is_control())
+        .take(80)
+        .collect();
+    let s = s.trim().trim_end_matches('.').trim();
+    format!("{}.{}", if s.is_empty() { "note" } else { s }, ext)
+}
+
+fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "noto_sans".into(),
+        egui::FontData::from_static(include_bytes!("../fonts/NotoSans-Regular.ttf")).into(),
+    );
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .insert(0, "noto_sans".into());
+    fonts
+        .families
+        .entry(egui::FontFamily::Monospace)
+        .or_default()
+        .push("noto_sans".into());
+    #[cfg(windows)]
+    {
+        if let Ok(bytes) = fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+            fonts
+                .font_data
+                .insert("segoe_ui".into(), egui::FontData::from_owned(bytes).into());
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "segoe_ui".into());
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn main() -> eframe::Result {
+    let arg = std::env::args().nth(1);
+    if arg.as_deref() == Some("--version") {
+        println!("rustnote {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if arg.as_deref() == Some("--smoke") {
+        let directory =
+            std::env::temp_dir().join(format!("rustnote-smoke-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&directory).expect("create smoke directory");
+        let path = directory.join("notes.db");
+        let store = Store::open(&path).expect("open smoke database");
+        let note = store
+            .create(OFFLINE, "Smoke test")
+            .expect("create smoke note");
+        store
+            .save(&note.id, "Smoke test", "# Ready")
+            .expect("save smoke note");
+        assert_eq!(
+            store
+                .get(&note.id)
+                .expect("read smoke note")
+                .expect("smoke note exists")
+                .body,
+            "# Ready"
+        );
+        drop(store);
+        let _ = fs::remove_dir_all(&directory);
+        println!("RustNote smoke passed");
+        return Ok(());
+    }
+    let data_dir = std::env::var_os("RUSTNOTE_DATA_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            directories::ProjectDirs::from("dev", "RustNote", "RustNote")
+                .map(|p| p.data_local_dir().to_path_buf())
+        })
+        .unwrap_or_else(|| Path::new(".").join("rustnote-data"));
+    let db_path = data_dir.join("notes.db");
+    let mut options = eframe::NativeOptions::default();
+    options.viewport = egui::ViewportBuilder::default()
+        .with_title("RustNote")
+        .with_inner_size([1100.0, 700.0])
+        .with_min_inner_size([700.0, 460.0]);
+    let bytes = include_bytes!("../../../assets/rustnote.png");
+    if let Ok(image) = image::load_from_memory(bytes) {
+        let rgba = image.to_rgba8();
+        options.viewport = options.viewport.with_icon(egui::IconData {
+            rgba: rgba.clone().into_raw(),
+            width: rgba.width(),
+            height: rgba.height(),
+        });
+    }
+    eframe::run_native(
+        "RustNote",
+        options,
+        Box::new(move |cc| {
+            let app = App::new(cc, db_path.clone())
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+            Ok(Box::new(app))
+        }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn filename_filters_windows_reserved_chars() {
+        assert_eq!(safe_filename("A/B: C?", "md"), "AB C.md");
+    }
+}

@@ -1,0 +1,32 @@
+[workspace]
+members = [
+    "crates/rustnote-core",
+    "crates/rustnote-cloud-client",
+    "crates/rustnote-desktop",
+    "crates/rustnote-worker",
+]
+default-members = ["crates/rustnote-desktop"]
+exclude = ["crates/rustnote-desktop/vendor/egui-winit"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+repository = "https://github.com/Dattrong0512/RustNote"
+
+[workspace.dependencies]
+rustnote-core = { path = "crates/rustnote-core" }
+rustnote-cloud-client = { path = "crates/rustnote-cloud-client" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+uuid = { version = "1", features = ["serde"] }
+
+[patch.crates-io]
+egui-winit = { path = "crates/rustnote-desktop/vendor/egui-winit" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

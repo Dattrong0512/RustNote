@@ -1,0 +1,28 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "rustnote-example",
+  "main": "build/worker/shim.mjs",
+  "compatibility_date": "2026-11-28",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "api.example.com", "custom_domain": true },
+    { "pattern": "share.example.com", "custom_domain": true }
+  ],
+  "vars": {
+    "OWNER_ORIGIN": "https://api.example.com",
+    "SHARE_ORIGIN": "https://share.example.com",
+    "ACCESS_ISSUER": "https://your-team.cloudflareaccess.com",
+    "ACCESS_AUDIENCE": "replace-with-access-audience"
+  },
+  "d1_databases": [{
+    "binding": "DB",
+    "database_name": "rustnote-example",
+    "database_id": "00000000-0000-0000-0000-000000000000",
+    "migrations_dir": "migrations"
+  }],
+  "r2_buckets": [{ "binding": "IMAGES", "bucket_name": "rustnote-images-example" }],
+  "build": { "command": "worker-build --release" },
+  "observability": { "enabled": false }
+}

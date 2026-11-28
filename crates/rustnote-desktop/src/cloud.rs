@@ -1,0 +1,401 @@
+use crate::{
+    export::attachment_ids,
+    store::{Store, OFFLINE},
+};
+use rustnote_cloud_client::{Client, Error};
+use rustnote_core::{Attachment, NoteWrite, PasswordChange, ShareInput, ShareLink, ShareMode};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashSet,
+    fs,
+    path::PathBuf,
+    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    thread,
+    time::Duration,
+};
+
+pub enum CloudCommand {
+    Restore,
+    SignIn(String),
+    SignOut,
+    Sync(String),
+    ListLinks(String),
+    CreateLink {
+        note_id: String,
+        editable: bool,
+        password: PasswordChange,
+    },
+    UpdateLink {
+        note_id: String,
+        link_id: String,
+        editable: bool,
+        password: PasswordChange,
+    },
+    RevokeLink {
+        note_id: String,
+        link_id: String,
+    },
+}
+
+pub enum CloudEvent {
+    SignedIn {
+        workspace_id: String,
+        label: String,
+    },
+    SignedOut,
+    Synced {
+        workspace_id: String,
+        conflicts: usize,
+        skipped: usize,
+    },
+    Links(Vec<ShareLink>),
+    Shared(ShareLink),
+    Updated(ShareLink),
+    Revoked(String),
+    Error(String),
+}
+
+pub struct CloudWorker {
+    tx: Sender<CloudCommand>,
+    rx: Receiver<CloudEvent>,
+}
+
+impl CloudWorker {
+    pub fn spawn(db_path: PathBuf, ctx: eframe::egui::Context) -> Self {
+        let (command_tx, command_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut store = match Store::open(db_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = event_tx.send(CloudEvent::Error(e.to_string()));
+                    return;
+                }
+            };
+            let mut client: Option<Client> = None;
+            let mut active_workspace: Option<String> = None;
+            loop {
+                let command = match command_rx.recv_timeout(Duration::from_secs(30)) {
+                    Ok(command) => command,
+                    Err(RecvTimeoutError::Timeout) => match active_workspace.clone() {
+                        Some(id) => CloudCommand::Sync(id),
+                        None => continue,
+                    },
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
+                let event = match command {
+                    CloudCommand::Restore => {
+                        match (
+                            store.setting("cloud_endpoint"),
+                            store.setting("cloud_subject"),
+                        ) {
+                            (Ok(Some(endpoint)), Ok(Some(subject))) => {
+                                match Client::new(&endpoint).and_then(|mut c| {
+                                    let identity = c.restore(&subject)?;
+                                    Ok((c, identity))
+                                }) {
+                                    Ok((c, identity)) => {
+                                        let id = workspace_id(c.endpoint(), &identity.subject);
+                                        let label = identity.email.clone();
+                                        let _ = store.upsert_workspace(
+                                            &id,
+                                            &label,
+                                            c.endpoint(),
+                                            &identity.subject,
+                                        );
+                                        client = Some(c);
+                                        active_workspace = Some(id.clone());
+                                        Some(CloudEvent::SignedIn {
+                                            workspace_id: id,
+                                            label,
+                                        })
+                                    }
+                                    Err(_) => None,
+                                }
+                            }
+                            _ => None,
+                        }
+                    }
+                    CloudCommand::SignIn(endpoint) => {
+                        match Client::new(&endpoint).and_then(|mut c| {
+                            let identity = c.sign_in()?;
+                            Ok((c, identity))
+                        }) {
+                            Ok((c, identity)) => {
+                                let id = workspace_id(c.endpoint(), &identity.subject);
+                                let label = identity.email.clone();
+                                let _ = store.upsert_workspace(
+                                    &id,
+                                    &label,
+                                    c.endpoint(),
+                                    &identity.subject,
+                                );
+                                let _ = store.set_setting("cloud_endpoint", c.endpoint());
+                                let _ = store.set_setting("cloud_subject", &identity.subject);
+                                client = Some(c);
+                                active_workspace = Some(id.clone());
+                                Some(CloudEvent::SignedIn {
+                                    workspace_id: id,
+                                    label,
+                                })
+                            }
+                            Err(e) => Some(CloudEvent::Error(e.to_string())),
+                        }
+                    }
+                    CloudCommand::SignOut => {
+                        if let Some(mut c) = client.take() {
+                            c.sign_out();
+                        }
+                        active_workspace = None;
+                        let _ = store.set_setting("cloud_endpoint", "");
+                        let _ = store.set_setting("cloud_subject", "");
+                        Some(CloudEvent::SignedOut)
+                    }
+                    CloudCommand::Sync(workspace_id) => match (&mut client, &active_workspace) {
+                        (Some(c), Some(active)) if active == &workspace_id => {
+                            match sync(&mut store, c, &workspace_id) {
+                                Ok((conflicts, skipped)) => Some(CloudEvent::Synced {
+                                    workspace_id,
+                                    conflicts,
+                                    skipped,
+                                }),
+                                Err(e) => Some(CloudEvent::Error(e)),
+                            }
+                        }
+                        _ => None,
+                    },
+                    CloudCommand::ListLinks(note_id) => {
+                        client.as_mut().map(|c| match c.links(&note_id) {
+                            Ok(links) => CloudEvent::Links(links),
+                            Err(e) => CloudEvent::Error(e.to_string()),
+                        })
+                    }
+                    CloudCommand::CreateLink {
+                        note_id,
+                        editable,
+                        password,
+                    } => client.as_mut().map(|c| {
+                        let input = ShareInput {
+                            mode: if editable {
+                                ShareMode::Editable
+                            } else {
+                                ShareMode::ReadOnly
+                            },
+                            password,
+                        };
+                        match c.create_link(&note_id, &input) {
+                            Ok(link) => CloudEvent::Shared(link),
+                            Err(e) => CloudEvent::Error(e.to_string()),
+                        }
+                    }),
+                    CloudCommand::UpdateLink {
+                        note_id,
+                        link_id,
+                        editable,
+                        password,
+                    } => client.as_mut().map(|c| {
+                        let input = ShareInput {
+                            mode: if editable {
+                                ShareMode::Editable
+                            } else {
+                                ShareMode::ReadOnly
+                            },
+                            password,
+                        };
+                        match c.update_link(&note_id, &link_id, &input) {
+                            Ok(link) => CloudEvent::Updated(link),
+                            Err(e) => CloudEvent::Error(e.to_string()),
+                        }
+                    }),
+                    CloudCommand::RevokeLink { note_id, link_id } => {
+                        client
+                            .as_mut()
+                            .map(|c| match c.revoke_link(&note_id, &link_id) {
+                                Ok(()) => CloudEvent::Revoked(link_id),
+                                Err(e) => CloudEvent::Error(e.to_string()),
+                            })
+                    }
+                };
+                if let Some(event) = event {
+                    let _ = event_tx.send(event);
+                    ctx.request_repaint();
+                }
+            }
+        });
+        Self {
+            tx: command_tx,
+            rx: event_rx,
+        }
+    }
+    pub fn send(&self, command: CloudCommand) {
+        let _ = self.tx.send(command);
+    }
+    pub fn try_recv(&self) -> Option<CloudEvent> {
+        self.rx.try_recv().ok()
+    }
+}
+
+fn workspace_id(endpoint: &str, subject: &str) -> String {
+    format!(
+        "cloud:{:x}",
+        Sha256::digest(format!("{endpoint}\0{subject}"))
+    )[..22]
+        .to_owned()
+}
+
+fn sync(
+    store: &mut Store,
+    client: &mut Client,
+    workspace_id: &str,
+) -> Result<(usize, usize), String> {
+    if workspace_id == OFFLINE {
+        return Ok((0, 0));
+    }
+    let mut conflicts = 0;
+    let mut conflicted = HashSet::new();
+    let mut failed = HashSet::new();
+    let mut skipped = 0;
+    for item in store.pending(workspace_id).map_err(|e| e.to_string())? {
+        if conflicted.contains(&item.note_id) || failed.contains(&item.note_id) {
+            continue;
+        }
+        let attempt = (|| -> Result<(), String> {
+            let note = store
+                .get(&item.note_id)
+                .map_err(|e| e.to_string())?
+                .ok_or("Pending note missing")?;
+            let base = if let Some(base) = item.base_revision {
+                base
+            } else {
+                let revision = note.remote_revision.unwrap_or(0);
+                store
+                    .set_outbox_base(item.id, revision)
+                    .map_err(|e| e.to_string())?;
+                revision
+            };
+            let assets = store.assets(&item.note_id).map_err(|e| e.to_string())?;
+            let referenced = attachment_ids(&item.body);
+            let mut attachments = Vec::new();
+            for digest in referenced {
+                if attachments.iter().any(|a: &Attachment| a.digest == digest) {
+                    continue;
+                }
+                let asset = assets
+                    .iter()
+                    .find(|a| a.id == digest)
+                    .ok_or_else(|| format!("Missing image: {digest}"))?;
+                let bytes = fs::read(&asset.path).map_err(|e| e.to_string())?;
+                let attachment = Attachment {
+                    digest: asset.id.clone(),
+                    media_type: asset.mime.clone(),
+                    size: bytes.len() as u64,
+                };
+                client
+                    .upload_image(&item.note_id, &attachment, &bytes)
+                    .map_err(|e| e.to_string())?;
+                attachments.push(attachment);
+            }
+            let write = NoteWrite {
+                mutation_id: item.mutation_id.clone(),
+                base_revision: base,
+                title: item.title.clone(),
+                body: item.body.clone(),
+                attachments,
+                deleted: item.deleted,
+            };
+            match client.write_note(&item.note_id, &write) {
+                Ok(remote) => {
+                    store
+                        .ack_written(item.id, &item.note_id, remote.revision)
+                        .map_err(|e| e.to_string())?;
+                }
+                Err(Error::Conflict(remote)) => {
+                    store
+                        .resolve_conflict(workspace_id, &remote)
+                        .map_err(|e| e.to_string())?;
+                    download_images(store, client, &remote)?;
+                    conflicted.insert(item.note_id.clone());
+                    conflicts += 1;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+            Ok(())
+        })();
+        if let Err(message) = attempt {
+            if message.contains("Could not reach")
+                || message.contains("Sign in")
+                || message.contains("Too many requests")
+            {
+                return Err(message);
+            }
+            skipped += 1;
+            failed.insert(item.note_id.clone());
+        }
+    }
+    let cursor_key = format!("cursor:{workspace_id}");
+    let mut cursor = store
+        .setting(&cursor_key)
+        .map_err(|e| e.to_string())?
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    loop {
+        let page = client.notes(cursor).map_err(|e| e.to_string())?;
+        for remote in &page.notes {
+            if store
+                .pending(workspace_id)
+                .map_err(|e| e.to_string())?
+                .iter()
+                .any(|p| p.note_id == remote.id)
+            {
+                continue;
+            }
+            let applied = store
+                .apply_remote(workspace_id, remote)
+                .map_err(|e| e.to_string())?;
+            if applied
+                || store
+                    .get(&remote.id)
+                    .map_err(|e| e.to_string())?
+                    .is_some_and(|n| {
+                        n.workspace_id == workspace_id && n.remote_revision == Some(remote.revision)
+                    })
+            {
+                download_images(store, client, remote).map_err(|e| e.to_string())?;
+            }
+        }
+        if page.next_cursor == cursor {
+            break;
+        }
+        cursor = page.next_cursor;
+        store
+            .set_setting(&cursor_key, &cursor.to_string())
+            .map_err(|e| e.to_string())?;
+        if !page.has_more {
+            break;
+        }
+    }
+    Ok((conflicts, skipped))
+}
+
+fn download_images(
+    store: &Store,
+    client: &mut Client,
+    note: &rustnote_core::Note,
+) -> Result<(), String> {
+    if note.deleted {
+        return Ok(());
+    }
+    let existing = store.assets(&note.id).map_err(|e| e.to_string())?;
+    for attachment in &note.attachments {
+        if existing.iter().any(|a| a.id == attachment.digest) {
+            continue;
+        }
+        let bytes = client
+            .download_image(&note.id, attachment)
+            .map_err(|e| e.to_string())?;
+        store
+            .add_image(&note.id, &bytes, &attachment.media_type)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}

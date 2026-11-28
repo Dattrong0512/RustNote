@@ -1,0 +1,14 @@
+[package]
+name = "rustnote-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+serde.workspace = true
+url = "2.5"
+
+[dev-dependencies]
+serde_json.workspace = true

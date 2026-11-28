@@ -1,0 +1,34 @@
+[package]
+name = "rustnote-desktop"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[[bin]]
+name = "rustnote"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.36.2", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "accesskit", "links"] }
+egui_extras = { version = "0.36.2", default-features = false, features = ["image"] }
+arboard = { version = "3.7", default-features = true }
+egui_commonmark = "=0.25.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+uuid = { version = "1", features = ["v4"] }
+directories = "6"
+rfd = "0.15"
+pulldown-cmark = "0.13"
+html-escape = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+base64 = "0.22"
+rustnote-core = { path = "../rustnote-core" }
+rustnote-cloud-client = { path = "../rustnote-cloud-client" }
+
+[dev-dependencies]
+tempfile = "3"
+
+[build-dependencies]
+winresource = "0.1"

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=RustNote
+Comment=A lightweight local notes app
+Exec=rustnote
+Icon=rustnote
+Terminal=false
+Categories=Utility;TextEditor;

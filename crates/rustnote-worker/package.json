@@ -1,0 +1,13 @@
+{
+  "name": "rustnote-worker-local",
+  "private": true,
+  "scripts": {
+    "build": "worker-build --release",
+    "test": "node --test tests/*.test.mjs",
+    "dev": "wrangler dev --local"
+  },
+  "devDependencies": {
+    "miniflare": "5.20261127.0-beta",
+    "wrangler": "^4.98.0"
+  }
+}
