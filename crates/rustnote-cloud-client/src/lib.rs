@@ -213,13 +213,27 @@ impl Client {
         credentials: Option<Credentials>,
         access: Grant,
     ) {
-        let session = Session {
+        self.set_session(identity, credentials, access);
+        self.remember_session();
+    }
+
+    fn set_session(
+        &mut self,
+        identity: &Identity,
+        credentials: Option<Credentials>,
+        access: Grant,
+    ) {
+        self.session = Some(Session {
             subject: identity.subject.clone(),
             credentials,
             access,
-        };
-        self.save_credentials(&session);
-        self.session = Some(session);
+        });
+    }
+
+    pub fn remember_session(&self) {
+        if let Some(session) = &self.session {
+            self.save_credentials(session);
+        }
     }
 
     fn credential_entry(&self, subject: &str) -> Result<keyring::Entry> {

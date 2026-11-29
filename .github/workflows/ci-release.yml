@@ -130,7 +130,7 @@ jobs:
           lipo dist/rustnote-universal -verify_arch x86_64 arm64
       - name: Package and ad hoc sign app
         run: |
-          VERSION=0.2.1
+          VERSION=0.2.2
           if [[ -n "$RELEASE_TAG" ]]; then VERSION="${RELEASE_TAG#v}"; fi
           python3 scripts/release.py macos dist/rustnote-universal dist/RustNote-macos-universal.zip "$VERSION"
           ditto -x -k dist/RustNote-macos-universal.zip dist/smoke

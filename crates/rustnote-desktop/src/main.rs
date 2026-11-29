@@ -112,9 +112,11 @@ struct PendingCloudLogin {
     progress: Option<LoginProgress>,
 }
 
-impl Drop for PendingCloudLogin {
+impl Drop for App {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Relaxed);
+        if let Some(login) = &self.cloud_login {
+            login.cancelled.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -443,6 +445,15 @@ impl App {
                         }
                     }
                 }
+                CloudEvent::SignInReady(attempt)
+                    if self.show_account
+                        && self
+                            .cloud_login
+                            .as_ref()
+                            .is_some_and(|login| Arc::ptr_eq(&attempt, &login.cancelled)) =>
+                {
+                    self.cloud.send(CloudCommand::ActivateSignIn(attempt));
+                }
                 CloudEvent::AccountError(attempt, message) => {
                     if attempt.as_ref().is_none_or(|flag| {
                         self.cloud_login
@@ -454,7 +465,12 @@ impl App {
                         self.status(message);
                     }
                 }
-                CloudEvent::Accounts(accounts) => {
+                CloudEvent::Accounts(attempt, accounts)
+                    if self
+                        .cloud_login
+                        .as_ref()
+                        .is_some_and(|login| Arc::ptr_eq(&attempt, &login.cancelled)) =>
+                {
                     self.cloud_login = None;
                     self.cloud_busy = false;
                     if self.show_account {
@@ -477,7 +493,7 @@ impl App {
                     self.cloud_workspace = Some(workspace_id.clone());
                     self.refresh_workspaces();
                     self.status(format!("{}: {label}", self.t("Connected", "Đã kết nối")));
-                    if open_workspace {
+                    if open_workspace && self.show_account {
                         self.choose_workspace(workspace_id.clone());
                         self.show_account = false;
                     }
@@ -491,9 +507,7 @@ impl App {
                     self.choose_workspace(OFFLINE.into());
                     self.refresh_workspaces();
                     self.status(self.t("Signed out", "Đã đăng xuất"));
-                    if self.show_account {
-                        self.start_cloud_login();
-                    }
+                    self.show_account = false;
                 }
                 CloudEvent::Synced {
                     workspace_id,
@@ -676,7 +690,7 @@ impl eframe::App for App {
                                 && !self.cloud_busy
                                 && self.cloud_accounts.is_empty()
                             {
-                                self.start_cloud_login();
+                                self.start_cloud_login(None);
                             }
                             ui.close();
                         }
@@ -987,14 +1001,30 @@ fn register_attachment(ctx: &egui::Context, asset: &store::Asset) -> Option<Stri
 }
 
 impl App {
-    fn start_cloud_login(&mut self) {
+    fn start_cloud_login(&mut self, account: Option<String>) {
         let cancelled = Arc::new(AtomicBool::new(false));
-        self.cloud.send(CloudCommand::SignIn(cancelled.clone()));
+        let progress = account.as_ref().map(|_| LoginProgress::Authorized);
+        self.cloud.send(CloudCommand::SignIn {
+            account,
+            attempt: Arc::clone(&cancelled),
+        });
         self.cloud_login = Some(PendingCloudLogin {
             cancelled,
-            progress: None,
+            progress,
         });
         self.cloud_busy = true;
+    }
+
+    fn cancel_cloud_login(&mut self) {
+        if self
+            .cloud_login
+            .as_ref()
+            .is_some_and(|login| !login.cancelled.swap(true, Ordering::Relaxed))
+        {
+            self.cloud_login = None;
+            self.cloud.send(CloudCommand::CancelSignIn);
+            self.cloud_busy = false;
+        }
     }
 
     fn waiting_for_cloud_consent(&self) -> bool {
@@ -1063,8 +1093,7 @@ impl App {
                     }
                     if let Some(account_id) = chosen {
                         self.cloud_accounts.clear();
-                        self.cloud_busy = true;
-                        self.cloud.send(CloudCommand::ChooseAccount(account_id));
+                        self.start_cloud_login(Some(account_id));
                         self.status(
                             self.t("Setting up cloud sync…", "Đang thiết lập đồng bộ đám mây…"),
                         );
@@ -1074,7 +1103,7 @@ impl App {
                         .button(self.t("Get a sign-in link", "Lấy liên kết đăng nhập"))
                         .clicked()
                 {
-                    self.start_cloud_login();
+                    self.start_cloud_login(None);
                 }
                 if self.cloud_workspace.is_some()
                     && ui
@@ -1114,7 +1143,7 @@ impl App {
                             )
                             .clicked()
                         {
-                            self.cloud_login = None;
+                            self.cancel_cloud_login();
                             self.cloud_busy = true;
                             self.cloud.send(CloudCommand::LegacySignIn(
                                 self.endpoint_input.trim().to_owned(),
@@ -1129,9 +1158,8 @@ impl App {
             self.cloud.send(CloudCommand::CancelSignIn);
             self.status(self.t("Cloud sign-in canceled", "Đã hủy đăng nhập Cloudflare"));
         }
-        if !open && self.waiting_for_cloud_consent() {
-            self.cloud_login = None;
-            self.cloud_busy = false;
+        if !open {
+            self.cancel_cloud_login();
         }
         self.show_account = open;
     }

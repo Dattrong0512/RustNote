@@ -105,7 +105,11 @@ pub fn sign_in(
             return Ok(None);
         }
         progress(LoginProgress::Authorized);
-        select_account(&CloudApi::new(token), preferred_account).map(Some)
+        select_account(
+            &CloudApi::new(token).with_cancellation(cancelled),
+            preferred_account,
+        )
+        .map(Some)
     })();
     if !matches!(result, Ok(Some(SignIn::ChooseAccount(_)))) {
         wrangler::logout(tool_dir);
@@ -113,7 +117,7 @@ pub fn sign_in(
     result
 }
 
-fn select_account(api: &CloudApi, preferred_account: Option<&str>) -> Result<SignIn> {
+fn select_account(api: &CloudApi<'_>, preferred_account: Option<&str>) -> Result<SignIn> {
     let user = api.user()?;
     let accounts = api.accounts()?;
     if let Some(account) = accounts
@@ -139,16 +143,23 @@ fn select_account(api: &CloudApi, preferred_account: Option<&str>) -> Result<Sig
     Ok(SignIn::ChooseAccount(accounts))
 }
 
-pub fn connect(tool_dir: &Path, account_id: &str) -> Result<SignIn> {
-    let api = CloudApi::new(wrangler::token(tool_dir)?);
+pub fn connect(
+    tool_dir: &Path,
+    account_id: &str,
+    cancelled: &AtomicBool,
+) -> Result<Option<SignIn>> {
     let result = (|| {
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let api = CloudApi::new(wrangler::token(tool_dir)?).with_cancellation(cancelled);
         let user = api.user()?;
         let accounts = api.accounts()?;
         let account = accounts
             .iter()
             .find(|account| account.id == account_id)
             .ok_or_else(|| other("This Cloudflare login did not grant access to that account"))?;
-        api.provision(&user, account)
+        api.provision(&user, account).map(Some)
     })();
     wrangler::logout(tool_dir);
     result
@@ -158,13 +169,14 @@ pub fn logout(tool_dir: &Path) {
     wrangler::logout(tool_dir);
 }
 
-struct CloudApi {
+struct CloudApi<'a> {
     agent: Agent,
     base: String,
     token: String,
+    cancelled: Option<&'a AtomicBool>,
 }
 
-impl CloudApi {
+impl<'a> CloudApi<'a> {
     fn new(token: String) -> Self {
         Self {
             agent: Agent::config_builder()
@@ -175,7 +187,23 @@ impl CloudApi {
                 .into(),
             base: API.into(),
             token,
+            cancelled: None,
         }
+    }
+
+    fn with_cancellation(mut self, cancelled: &'a AtomicBool) -> Self {
+        self.cancelled = Some(cancelled);
+        self
+    }
+
+    fn check_active(&self) -> Result<()> {
+        if self
+            .cancelled
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return Err(other("Cloudflare sign-in was canceled"));
+        }
+        Ok(())
     }
 
     fn user(&self) -> Result<CloudUser> {
@@ -217,6 +245,7 @@ impl CloudApi {
 
     fn provision(&self, user: &CloudUser, account: &Account) -> Result<SignIn> {
         let (endpoint, keys, enabled_route) = self.ensure_workspace(user, account)?;
+        self.check_active()?;
         let mut client = Client::new(&endpoint)?;
         let grant = managed_grant(&keys.sync_key)?;
         let mut response = client.identity(&grant);
@@ -226,7 +255,9 @@ impl CloudApi {
                 if !matches!(response, Err(Error::NotFound | Error::Other(_))) {
                     break;
                 }
+                self.check_active()?;
                 std::thread::sleep(Duration::from_secs(delay));
+                self.check_active()?;
                 response = client.identity(&grant);
             }
         }
@@ -236,7 +267,8 @@ impl CloudApi {
                 "The existing Worker does not match this Cloudflare user",
             ));
         }
-        client.start_session(&identity, None, grant);
+        self.check_active()?;
+        client.set_session(&identity, None, grant);
         Ok(SignIn::Connected {
             client,
             identity,
@@ -523,6 +555,7 @@ impl CloudApi {
         action: &str,
         missing_ok: bool,
     ) -> Result<Option<T>> {
+        self.check_active()?;
         let mut response = send(
             &self.agent,
             method,
@@ -744,7 +777,8 @@ mod tests {
                     write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
                 }
             });
-            let mut api = CloudApi::new("test-oauth".into());
+            let cancelled = AtomicBool::new(false);
+            let mut api = CloudApi::new("test-oauth".into()).with_cancellation(&cancelled);
             api.base = base;
             let (first_url, first_keys, already_enabled) =
                 api.ensure_workspace(&user, &account).unwrap();
@@ -754,6 +788,11 @@ mod tests {
             assert!(already_enabled);
             assert_eq!(first_url, second_url);
             assert_eq!(first_keys.sync_key, second_keys.sync_key);
+            cancelled.store(true, Ordering::Relaxed);
+            api.base = "invalid base URL".into();
+            assert!(
+                matches!(api.user(), Err(Error::Other(message)) if message == "Cloudflare sign-in was canceled")
+            );
         });
     }
 }

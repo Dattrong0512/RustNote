@@ -1,7 +1,8 @@
 use crate::store::{Store, OFFLINE};
 use rustnote_cloud_client::{managed, Client, Error};
 use rustnote_core::{
-    attachment_digests, Attachment, NoteWrite, PasswordChange, ShareInput, ShareLink, ShareMode,
+    attachment_digests, Attachment, Identity, NoteWrite, PasswordChange, ShareInput, ShareLink,
+    ShareMode,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -17,8 +18,11 @@ use std::{
 
 pub enum CloudCommand {
     Restore,
-    SignIn(Arc<AtomicBool>),
-    ChooseAccount(String),
+    SignIn {
+        account: Option<String>,
+        attempt: Arc<AtomicBool>,
+    },
+    ActivateSignIn(Arc<AtomicBool>),
     CancelSignIn,
     LegacySignIn(String),
     SignOut,
@@ -43,8 +47,9 @@ pub enum CloudCommand {
 
 pub enum CloudEvent {
     LoginProgress(Arc<AtomicBool>, managed::LoginProgress),
+    SignInReady(Arc<AtomicBool>),
     AccountError(Option<Arc<AtomicBool>>, String),
-    Accounts(Vec<managed::Account>),
+    Accounts(Arc<AtomicBool>, Vec<managed::Account>),
     SignedIn {
         workspace_id: String,
         label: String,
@@ -68,6 +73,13 @@ pub struct CloudWorker {
     rx: Receiver<CloudEvent>,
 }
 
+struct PendingSignIn {
+    attempt: Arc<AtomicBool>,
+    client: Client,
+    identity: Identity,
+    account_id: String,
+}
+
 impl CloudWorker {
     pub fn spawn(db_path: PathBuf, ctx: eframe::egui::Context) -> Self {
         let (command_tx, command_rx) = mpsc::channel();
@@ -87,6 +99,7 @@ impl CloudWorker {
                 }
             };
             let mut client: Option<Client> = None;
+            let mut pending_sign_in: Option<PendingSignIn> = None;
             let mut active_workspace: Option<String> = None;
             let mut retry_restore = true;
             loop {
@@ -142,42 +155,32 @@ impl CloudWorker {
                             }
                         }
                     }
-                    CloudCommand::SignIn(_) | CloudCommand::ChooseAccount(_) => {
-                        let attempt = match &command {
-                            CloudCommand::SignIn(attempt) => Some(Arc::clone(attempt)),
-                            _ => None,
+                    CloudCommand::SignIn { account, attempt } => {
+                        if client.is_some() {
+                            continue;
+                        }
+                        let result = if let Some(account_id) = account {
+                            managed::connect(&tool_dir, &account_id, &attempt)
+                        } else {
+                            let preferred = store
+                                .setting("cloud_account_id")
+                                .ok()
+                                .flatten()
+                                .filter(|id| !id.is_empty());
+                            managed::sign_in(
+                                &tool_dir,
+                                preferred.as_deref(),
+                                &attempt,
+                                |progress| {
+                                    let _ = event_tx.send(CloudEvent::LoginProgress(
+                                        Arc::clone(&attempt),
+                                        progress,
+                                    ));
+                                    ctx.request_repaint();
+                                },
+                            )
                         };
-                        let result = match command {
-                            CloudCommand::ChooseAccount(account_id) => {
-                                managed::connect(&tool_dir, &account_id).map(Some)
-                            }
-                            CloudCommand::SignIn(cancelled) => {
-                                if client.is_some() {
-                                    continue;
-                                }
-                                let preferred = store
-                                    .setting("cloud_account_id")
-                                    .ok()
-                                    .flatten()
-                                    .filter(|id| !id.is_empty());
-                                managed::sign_in(
-                                    &tool_dir,
-                                    preferred.as_deref(),
-                                    &cancelled,
-                                    |progress| {
-                                        let _ = event_tx.send(CloudEvent::LoginProgress(
-                                            Arc::clone(&cancelled),
-                                            progress,
-                                        ));
-                                        ctx.request_repaint();
-                                    },
-                                )
-                            }
-                            _ => unreachable!(),
-                        };
-                        let cancelled = attempt
-                            .as_ref()
-                            .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                        let cancelled = attempt.load(Ordering::Relaxed);
                         match result {
                             Ok(None) => None,
                             Ok(Some(managed::SignIn::ChooseAccount(_))) if cancelled => {
@@ -185,35 +188,56 @@ impl CloudWorker {
                                 None
                             }
                             Ok(Some(managed::SignIn::ChooseAccount(accounts))) => {
-                                Some(CloudEvent::Accounts(accounts))
+                                Some(CloudEvent::Accounts(attempt, accounts))
                             }
+                            Ok(Some(managed::SignIn::Connected { .. })) if cancelled => None,
                             Ok(Some(managed::SignIn::Connected {
                                 client: c,
                                 identity,
                                 account_id,
                             })) => {
-                                let id = workspace_id(c.endpoint(), &identity.subject);
-                                let label = identity.email.clone();
-                                let _ = store.upsert_workspace(
-                                    &id,
-                                    &label,
-                                    c.endpoint(),
-                                    &identity.subject,
-                                );
-                                let _ = store.set_setting("cloud_endpoint", c.endpoint());
-                                let _ = store.set_setting("cloud_subject", &identity.subject);
-                                let _ = store.set_setting("cloud_account_id", &account_id);
-                                client = Some(c);
-                                active_workspace = Some(id.clone());
-                                Some(CloudEvent::SignedIn {
-                                    workspace_id: id,
-                                    label,
-                                    open_workspace: true,
-                                })
+                                pending_sign_in = Some(PendingSignIn {
+                                    attempt: Arc::clone(&attempt),
+                                    client: c,
+                                    identity,
+                                    account_id,
+                                });
+                                Some(CloudEvent::SignInReady(attempt))
                             }
                             Err(_) if cancelled => None,
-                            Err(e) => Some(CloudEvent::AccountError(attempt, e.to_string())),
+                            Err(e) => Some(CloudEvent::AccountError(Some(attempt), e.to_string())),
                         }
+                    }
+                    CloudCommand::ActivateSignIn(attempt) => {
+                        let Some(PendingSignIn {
+                            client: c,
+                            identity,
+                            account_id,
+                            ..
+                        }) = pending_sign_in
+                            .take_if(|pending| Arc::ptr_eq(&attempt, &pending.attempt))
+                        else {
+                            continue;
+                        };
+                        // Activation and dismissal both claim the same pending attempt.
+                        if attempt.swap(true, Ordering::Relaxed) {
+                            continue;
+                        }
+                        let id = workspace_id(c.endpoint(), &identity.subject);
+                        let label = identity.email.clone();
+                        let _ =
+                            store.upsert_workspace(&id, &label, c.endpoint(), &identity.subject);
+                        let _ = store.set_setting("cloud_endpoint", c.endpoint());
+                        let _ = store.set_setting("cloud_subject", &identity.subject);
+                        let _ = store.set_setting("cloud_account_id", &account_id);
+                        c.remember_session();
+                        client = Some(c);
+                        active_workspace = Some(id.clone());
+                        Some(CloudEvent::SignedIn {
+                            workspace_id: id,
+                            label,
+                            open_workspace: true,
+                        })
                     }
                     CloudCommand::LegacySignIn(endpoint) => {
                         match Client::new(&endpoint).and_then(|mut c| {
@@ -244,6 +268,7 @@ impl CloudWorker {
                         }
                     }
                     CloudCommand::CancelSignIn => {
+                        pending_sign_in = None;
                         managed::logout(&tool_dir);
                         None
                     }
