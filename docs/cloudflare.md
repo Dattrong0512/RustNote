@@ -1,6 +1,6 @@
 # Cloudflare setup
 
-The desktop app works offline by default. Open **⋯ → Cloud account → Sign in to Cloudflare** to enable sync and live links. On first use, RustNote downloads Node.js and installs Cloudflare Wrangler in its own data folder. Wrangler opens your browser to ask permission to read your identity and account and to manage Workers and storage.
+The desktop app works offline by default. To enable sync and live links, open **⋯ → Cloud account** at the top left. On first use, RustNote downloads Node.js and installs Cloudflare Wrangler in its own data folder. Select **Open in browser** beside the sign-in URL and approve access to your Cloudflare account. You can also copy the URL into an open browser.
 
 RustNote creates a Worker, a D1 database for text, and a private R2 bucket for images in your Cloudflare account. It reuses the workspace when you sign in with the same Cloudflare user and account on another device. If your login can access several accounts and several are eligible, RustNote asks which one to use. Enable R2 in the Cloudflare dashboard if the account has never used it. [Wrangler login](https://developers.cloudflare.com/workers/wrangler/commands/general/#login) · [Get started with R2](https://developers.cloudflare.com/r2/get-started/)
 

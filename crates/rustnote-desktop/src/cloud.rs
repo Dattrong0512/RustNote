@@ -8,14 +8,16 @@ use std::{
     collections::HashSet,
     fs,
     path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    sync::Arc,
     thread,
     time::Duration,
 };
 
 pub enum CloudCommand {
     Restore,
-    SignIn,
+    SignIn(Arc<AtomicBool>),
     ChooseAccount(String),
     CancelSignIn,
     LegacySignIn(String),
@@ -40,6 +42,8 @@ pub enum CloudCommand {
 }
 
 pub enum CloudEvent {
+    LoginProgress(Arc<AtomicBool>, managed::LoginProgress),
+    AccountError(Option<Arc<AtomicBool>>, String),
     Accounts(Vec<managed::Account>),
     SignedIn {
         workspace_id: String,
@@ -138,26 +142,56 @@ impl CloudWorker {
                             }
                         }
                     }
-                    CloudCommand::SignIn | CloudCommand::ChooseAccount(_) => {
-                        let result = if let CloudCommand::ChooseAccount(account_id) = command {
-                            managed::connect(&tool_dir, &account_id)
-                        } else {
-                            let preferred = store
-                                .setting("cloud_account_id")
-                                .ok()
-                                .flatten()
-                                .filter(|id| !id.is_empty());
-                            managed::sign_in(&tool_dir, preferred.as_deref())
+                    CloudCommand::SignIn(_) | CloudCommand::ChooseAccount(_) => {
+                        let attempt = match &command {
+                            CloudCommand::SignIn(attempt) => Some(Arc::clone(attempt)),
+                            _ => None,
                         };
+                        let result = match command {
+                            CloudCommand::ChooseAccount(account_id) => {
+                                managed::connect(&tool_dir, &account_id).map(Some)
+                            }
+                            CloudCommand::SignIn(cancelled) => {
+                                if client.is_some() {
+                                    continue;
+                                }
+                                let preferred = store
+                                    .setting("cloud_account_id")
+                                    .ok()
+                                    .flatten()
+                                    .filter(|id| !id.is_empty());
+                                managed::sign_in(
+                                    &tool_dir,
+                                    preferred.as_deref(),
+                                    &cancelled,
+                                    |progress| {
+                                        let _ = event_tx.send(CloudEvent::LoginProgress(
+                                            Arc::clone(&cancelled),
+                                            progress,
+                                        ));
+                                        ctx.request_repaint();
+                                    },
+                                )
+                            }
+                            _ => unreachable!(),
+                        };
+                        let cancelled = attempt
+                            .as_ref()
+                            .is_some_and(|flag| flag.load(Ordering::Relaxed));
                         match result {
-                            Ok(managed::SignIn::ChooseAccount(accounts)) => {
+                            Ok(None) => None,
+                            Ok(Some(managed::SignIn::ChooseAccount(_))) if cancelled => {
+                                managed::logout(&tool_dir);
+                                None
+                            }
+                            Ok(Some(managed::SignIn::ChooseAccount(accounts))) => {
                                 Some(CloudEvent::Accounts(accounts))
                             }
-                            Ok(managed::SignIn::Connected {
+                            Ok(Some(managed::SignIn::Connected {
                                 client: c,
                                 identity,
                                 account_id,
-                            }) => {
+                            })) => {
                                 let id = workspace_id(c.endpoint(), &identity.subject);
                                 let label = identity.email.clone();
                                 let _ = store.upsert_workspace(
@@ -177,7 +211,8 @@ impl CloudWorker {
                                     open_workspace: true,
                                 })
                             }
-                            Err(e) => Some(CloudEvent::Error(e.to_string())),
+                            Err(_) if cancelled => None,
+                            Err(e) => Some(CloudEvent::AccountError(attempt, e.to_string())),
                         }
                     }
                     CloudCommand::LegacySignIn(endpoint) => {
@@ -205,7 +240,7 @@ impl CloudWorker {
                                     open_workspace: true,
                                 })
                             }
-                            Err(e) => Some(CloudEvent::Error(e.to_string())),
+                            Err(e) => Some(CloudEvent::AccountError(None, e.to_string())),
                         }
                     }
                     CloudCommand::CancelSignIn => {

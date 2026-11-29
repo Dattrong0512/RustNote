@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use base64::Engine;
@@ -83,10 +84,30 @@ struct WorkspaceKeys {
     password_pepper: String,
 }
 
-pub fn sign_in(tool_dir: &Path, preferred_account: Option<&str>) -> Result<SignIn> {
-    let api = CloudApi::new(wrangler::login(tool_dir)?);
-    let result = select_account(&api, preferred_account);
-    if !matches!(result, Ok(SignIn::ChooseAccount(_))) {
+pub enum LoginProgress {
+    Url(String),
+    Authorized,
+}
+
+pub fn sign_in(
+    tool_dir: &Path,
+    preferred_account: Option<&str>,
+    cancelled: &AtomicBool,
+    mut progress: impl FnMut(LoginProgress),
+) -> Result<Option<SignIn>> {
+    let result = (|| {
+        let Some(token) =
+            wrangler::login(tool_dir, cancelled, |url| progress(LoginProgress::Url(url)))?
+        else {
+            return Ok(None);
+        };
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        progress(LoginProgress::Authorized);
+        select_account(&CloudApi::new(token), preferred_account).map(Some)
+    })();
+    if !matches!(result, Ok(Some(SignIn::ChooseAccount(_)))) {
         wrangler::logout(tool_dir);
     }
     result

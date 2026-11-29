@@ -14,6 +14,6 @@ Get RustNote for Windows, macOS, or Linux from [GitHub Releases](https://github.
 
 ## Build and connect
 
-In the desktop app, open **⋯ → Cloud account → Sign in to Cloudflare**, then approve access in your browser. RustNote installs Wrangler on first use and sets up the Worker, D1 database, and private R2 bucket in your Cloudflare account. Sign in on another device to open the same notes. [Cloudflare setup](docs/cloudflare.md)
+Open **⋯ → Cloud account** at the top left, select **Open in browser** beside the sign-in URL, and approve access. RustNote installs Wrangler on first use and sets up the Worker, D1 database, and private R2 bucket in your Cloudflare account. Sign in on another device to open the same notes. [Cloudflare setup](docs/cloudflare.md)
 
 Run `cargo run --locked -p rustnote-desktop` with stable Rust to build from source. To enable one-click setup in a source build, [build the Worker first](docs/cloudflare.md#build-from-source).

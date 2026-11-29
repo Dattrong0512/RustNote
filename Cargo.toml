@@ -10,7 +10,7 @@ exclude = ["crates/rustnote-desktop/vendor/egui-winit"]
 resolver = "3"
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.95"
 repository = "https://github.com/Dattrong0512/RustNote"

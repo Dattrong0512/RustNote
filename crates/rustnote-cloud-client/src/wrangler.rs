@@ -2,13 +2,16 @@
 //! Nothing is installed or downloaded until a cloud action calls this module.
 
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use url::Url;
 
 use crate::{Error, Result};
 
@@ -33,20 +36,98 @@ struct AuthToken {
     token: Option<String>,
 }
 
-pub(super) fn login(tool_dir: &Path) -> Result<String> {
-    let node = ensure_node(tool_dir)?;
-    ensure_wrangler(tool_dir, &node)?;
-    let mut command = wrangler_command(tool_dir, &node);
-    command.arg("login").arg("--scopes").args(SCOPES);
-    let status = command
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| error(format!("Could not start Cloudflare login: {e}")))?;
-    if !status.success() {
-        return Err(error("Cloudflare login was cancelled or failed"));
+pub(super) fn login(
+    tool_dir: &Path,
+    cancelled: &AtomicBool,
+    mut on_url: impl FnMut(String),
+) -> Result<Option<String>> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Ok(None);
     }
-    token_with_node(tool_dir, &node)
+    let node = ensure_node(tool_dir)?;
+    if cancelled.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    ensure_wrangler(tool_dir, &node)?;
+    if cancelled.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let mut command = wrangler_command(tool_dir, &node);
+    let mut child = command
+        .args(["login", "--browser=false", "--scopes"])
+        .args(SCOPES)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| error(format!("Could not start Cloudflare login: {e}")))?;
+
+    let stdout = child.stdout.take().expect("Wrangler stdout is piped");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout)
+            .lines()
+            .map_while(std::result::Result::ok)
+        {
+            if let Some(url) = login_url(&line) {
+                let _ = tx.send(url);
+            }
+        }
+    });
+
+    let started = Instant::now();
+    let mut url_ready = false;
+    let outcome = loop {
+        if cancelled.load(Ordering::Relaxed) {
+            break Ok(None);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                break token_with_node(tool_dir, &node).map(Some);
+            }
+            Ok(Some(_)) => break Err(error("Cloudflare sign-in failed or expired")),
+            Ok(None) => {}
+            Err(_) => break Err(error("Could not check Cloudflare sign-in")),
+        }
+        if !url_ready && started.elapsed() >= Duration::from_secs(30) {
+            break Err(error("Could not get the Cloudflare sign-in URL"));
+        }
+        if started.elapsed() >= Duration::from_secs(300) {
+            break Err(error("Cloudflare sign-in expired. Get a new sign-in link."));
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(url) if !url_ready => {
+                url_ready = true;
+                on_url(url);
+            }
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                std::thread::sleep(Duration::from_millis(100))
+            }
+        }
+    };
+    if !matches!(&outcome, Ok(Some(_))) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    outcome
+}
+
+fn login_url(line: &str) -> Option<String> {
+    let value = line
+        .trim()
+        .strip_prefix("Visit this link to authenticate: ")?;
+    let url = Url::parse(value).ok()?;
+    let valid = url.scheme() == "https"
+        && url.host_str() == Some("dash.cloudflare.com")
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/oauth2/auth"
+        && url.query().is_some()
+        && url.fragment().is_none();
+    valid.then(|| url.into())
 }
 
 pub(super) fn token(tool_dir: &Path) -> Result<String> {
@@ -142,6 +223,10 @@ fn configure_environment(command: &mut Command, tool_dir: &Path) {
         "CLOUDFLARE_API_ENVIRONMENT",
         "CLOUDFLARE_API_BASE_URL",
         "CLOUDFLARE_API_HEADERS",
+        "WRANGLER_AUTH_DOMAIN",
+        "WRANGLER_AUTH_URL",
+        "WRANGLER_TOKEN_URL",
+        "WRANGLER_REVOKE_URL",
         "WRANGLER_CLIENT_ID",
         "WRANGLER_LOG_PATH",
         "WRANGLER_OUTPUT_FILE_PATH",
@@ -454,6 +539,25 @@ fn error(message: impl Into<String>) -> Error {
     Error::Other(message.into())
 }
 
+#[cfg(test)]
+#[test]
+fn accepts_only_the_cloudflare_authorization_url() {
+    let url = "https://dash.cloudflare.com/oauth2/auth?state=example&code_challenge=example";
+    assert_eq!(
+        login_url(&format!("Visit this link to authenticate: {url}")).as_deref(),
+        Some(url)
+    );
+    for other in [
+        "https://dash.cloudflare.com.evil.test/oauth2/auth?state=example",
+        "https://name@dash.cloudflare.com/oauth2/auth?state=example",
+        "https://dash.cloudflare.com:444/oauth2/auth?state=example",
+        "http://dash.cloudflare.com/oauth2/auth?state=example",
+        "https://dash.cloudflare.com/oauth2/redirect?state=example",
+    ] {
+        assert!(login_url(&format!("Visit this link to authenticate: {other}")).is_none());
+    }
+}
+
 #[cfg(all(test, windows))]
 #[test]
 #[ignore = "downloads official Node.js and npm packages"]
@@ -463,4 +567,12 @@ fn installer_smoke_test() {
     ensure_wrangler(&dir, &node).unwrap();
     assert!(node.is_file());
     assert!(wrangler_js(&dir).is_file());
+
+    let cancelled = AtomicBool::new(false);
+    let result = login(&dir, &cancelled, |_| {
+        cancelled.store(true, Ordering::Relaxed)
+    })
+    .unwrap();
+    assert!(cancelled.load(Ordering::Relaxed));
+    assert!(result.is_none());
 }
